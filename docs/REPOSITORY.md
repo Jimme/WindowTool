@@ -18,6 +18,8 @@ WindowTool/
 ├── TrayManager.ahk
 ├── Settings.ahk
 ├── SettingsAppearance.ahk
+├── SettingsViewport.ahk
+├── assets/                # 内嵌程序图标
 ├── Startup.ahk
 ├── Updates.ahk
 ├── docs/                  # 含 RPD 和 ui-reference/

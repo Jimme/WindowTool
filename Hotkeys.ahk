@@ -330,6 +330,7 @@ ConfirmLeaveSettings(decision := "", action := "退出") {
                 return false
             }
         } else {
+            ClearConfigMessages()
             FillSettings(WT.configuredKeys.Length ? WT.configuredKeys : WT.keys)
             WT.processOption.Value := WT.showProcess
             WT.timeOption.Value := WT.showTime
@@ -399,6 +400,7 @@ RecordKey(ih, vk, sc) {
         return
     }
     c := WT.recorder.control
+    ClearConfigMessages()
     c.key := KeyFromVK(modifiers, vk)
     c.enabled.Value := true
     CancelRecording()

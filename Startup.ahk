@@ -146,6 +146,13 @@ StartupHelper() {
     }
 }
 
+StartupHelpText() {
+    global WT
+    return "登录后延迟 10 秒以管理员身份启动。应用修改时可能需要授权。"
+        . "`n启用时备份匹配的旧启动快捷方式，关闭后不会自动恢复。"
+        . "`n`n" WT.startupDetails
+}
+
 RefreshStartup(resetChoice := false) {
     global WT
     try {
@@ -154,13 +161,13 @@ RefreshStartup(resetChoice := false) {
             StartupOwned(task)
             definition := task.Definition
             issues := StartupIssues(definition, A_ScriptFullPath)
-            status := !task.Enabled ? "任务已停用" : issues != "" ? "已配置，需要处理" : "已启用，配置检查正常"
+            status := !task.Enabled ? "任务已停用" : issues != "" ? "已配置，需要处理" : "已启用"
             WT.startupDetails := status
                 . (issues != "" ? "`r`n" RTrim(issues, "`r`n") : "") "`r`n上次运行结果：" StartupResult(task.LastTaskResult)
                 . "`r`n任务路径：" (definition.Actions.Count ? definition.Actions.Item(1).Path : "无执行程序")
             note := issues != "" ? "配置详情请到“状态与诊断”查看。" : "启用后在登录时延迟 10 秒启动。"
         } else {
-            status := "尚未启用登录启动"
+            status := "未启用"
             note := "启用后在登录时延迟 10 秒启动。"
             WT.startupDetails := "未配置 WindowTool 管理员自启动任务。"
         }
@@ -176,7 +183,7 @@ RefreshStartup(resetChoice := false) {
             WT.startupDetails .= "`r`n源码运行模式仅查看；请从正式安装的 EXE 设置。"
         }
         WT.startupStatus.Text := status
-        WT.startupNote.Text := WT.startupRepair.Enabled ? "修复将立即启用自启，可能需要管理员授权。`n" note : note
+        WT.startupNote.Text := WT.startupRepair.Enabled ? "修复将立即启用自启，可能需要管理员授权。" : note
         WT.startupWarning := task && issues != ""
     } catch Error as e {
         WT.startupStatus.Text := "无法读取登录启动状态"
@@ -186,6 +193,8 @@ RefreshStartup(resetChoice := false) {
         WT.startupEnable.Enabled := false
         WT.startupRepair.Enabled := false
     }
+    WT.startupLabel := WT.startupStatus.Text
+    WT.startupStatus.Text := (WT.startupWarning ? "⚠  " : WT.startupBaseline ? "✓  " : "○  ") WT.startupStatus.Text
     UpdateStartupStatusColor()
     WT.startupRepair.Visible := WT.tabs.Value = 2 && WT.startupRepair.Enabled
     WT.configButtons[4].Enabled := HasUnsavedSettings()
@@ -234,6 +243,12 @@ StartupIsPreview() {
     return IsSet(WT_TEST) && WT_TEST
 }
 
+; 只接受等值的零时长或十秒，兼容任务计划程序补齐的零分量。
+StartupDurationMatches(value, seconds) {
+    return RegExMatch(value, "^P(?:0+D)?T(?:0+H)?(?:0+M)?0*" seconds "(?:\.0+)?S$")
+        || (seconds = 0 && RegExMatch(value, "^P(?:0+D|T0+H(?:0+M)?|T0+M)$"))
+}
+
 StartupIssues(definition, currentPath) {
     issues := ""
     if definition.Actions.Count != 1 || definition.Actions.Item(1).Type != 0
@@ -246,18 +261,30 @@ StartupIssues(definition, currentPath) {
             issues .= "任务指向其他安装路径，可更新为当前路径。`r`n"
         if action.Arguments != ""
             issues .= "启动参数与默认配置不同。`r`n"
+        SplitPath(currentPath, , &expectedDirectory)
         if !DirExist(action.WorkingDirectory)
             issues .= "工作目录不存在。`r`n"
+        else if RTrim(action.WorkingDirectory, "\") != RTrim(expectedDirectory, "\")
+            issues .= "工作目录与程序目录不同。`r`n"
     }
     if definition.Principal.RunLevel != 1 || definition.Principal.LogonType != 3
         issues .= "未使用交互会话的最高权限。`r`n"
+    if !StartupDurationMatches(definition.Settings.ExecutionTimeLimit, 0)
+        issues .= "执行时限应为无限制。`r`n"
+    if definition.Settings.DisallowStartIfOnBatteries
+        issues .= "电池供电时无法启动。`r`n"
+    if definition.Settings.StopIfGoingOnBatteries
+        issues .= "切换到电池供电时会停止。`r`n"
     validLogon := false
     expectedSid := StartupSID()
     if AccountSID(definition.Principal.UserId) != expectedSid
         issues .= "任务账户不是当前用户。`r`n"
     for trigger in definition.Triggers {
-        if trigger.Type = 9 && trigger.Enabled && AccountSID(trigger.UserId) = expectedSid
+        if trigger.Type = 9 && trigger.Enabled && AccountSID(trigger.UserId) = expectedSid {
             validLogon := true
+            if !StartupDurationMatches(trigger.Delay, 10)
+                issues .= "登录延迟应为 10 秒。`r`n"
+        }
     }
     if !validLogon
         issues .= "缺少有效的用户登录触发器。`r`n"

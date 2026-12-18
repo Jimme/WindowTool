@@ -19,10 +19,13 @@ if ($runtimeVersion -ne $releaseVersion) { throw 'Compiler metadata and runtime 
 foreach ($toolPath in @($AhkPath, $CompilerPath)) {
     if (!(Test-Path -LiteralPath $toolPath -PathType Leaf)) { throw "Tool not found: $toolPath" }
 }
+Assert-NewBuild $projectRoot $versions
 $releaseDirectory = Join-Path $projectRoot "release\$releaseVersion"
-New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
+# Create exclusively so concurrent builds cannot both write the same EXE.
+New-Item -ItemType Directory -Path $releaseDirectory -ErrorAction Stop | Out-Null
 $outputPath = Join-Path $releaseDirectory 'WindowTool.exe'
 $arguments = @('/in', ('"{0}"' -f $entryPath), '/out', ('"{0}"' -f $outputPath),
+    '/icon', ('"{0}"' -f (Join-Path $projectRoot 'assets\WindowTool.ico')),
     '/base', ('"{0}"' -f $AhkPath), '/compress', '0', '/silent', 'verbose')
 $compilerProcess = Start-Process -FilePath $CompilerPath -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
 if ($compilerProcess.ExitCode -ne 0 -or !(Test-Path -LiteralPath $outputPath)) { throw 'Build failed.' }

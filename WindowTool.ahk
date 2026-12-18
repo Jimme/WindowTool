@@ -10,8 +10,8 @@
 ; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See LICENSE.
 #Requires AutoHotkey v2.0
 #SingleInstance Off
-;@Ahk2Exe-SetVersion 0.2.1.2
-;@Ahk2Exe-SetProductVersion 0.2.1
+;@Ahk2Exe-SetVersion 0.3.0.3
+;@Ahk2Exe-SetProductVersion 0.3.0
 ;@Ahk2Exe-SetDescription WindowTool
 
 WT_TEST := A_Args.Length && (A_Args[1] = "--test" || A_Args[1] = "--probe"
@@ -148,8 +148,8 @@ PositionWindow(hwnd, mode) {
             "Int", moveX, "Int", moveY, "Int", 0, "Int", 0, "UInt", 0x4015)
             throw OSError()
         ; 最多等待 60ms 确认结果，正常窗口可顺序连按，目标中途卡住也不会无限等待。
-        deadline := A_TickCount + 60
-        while !WindowPositionReady(hwnd, moveX, moveY) && A_TickCount < deadline
+        deadline := UptimeMs() + 60
+        while !WindowPositionReady(hwnd, moveX, moveY) && UptimeMs() < deadline
             DllCall("Sleep", "UInt", 1)
         return true ; 表示请求已提交；60ms 内未确认时不把它当作执行成功。
     } catch TargetError {

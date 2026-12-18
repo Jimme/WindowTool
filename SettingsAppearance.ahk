@@ -4,7 +4,7 @@
 global WTColors := {panel: 0xF0F0F0, tab: 0xE5E5E5, frame: 0xB6B6B6, border: 0xC8C8C8,
     line: 0xD0D0D0, keyLine: 0xC9C9C9, groupBorder: 0xBEBEBE, ink: 0x222222, muted: 0x555555, white: 0xFFFFFF, header: 0xECECEC,
     accent: 0x0067C0, recording: 0xEAF3FB, hover: 0xF7F7F7, hoverBorder: 0x929292,
-    idleKey: 0xE8E8E8, idleKeyHover: 0xF2F2F2,
+    idleKey: 0xE8E8E8, idleKeyHover: 0xF2F2F2, pending: 0xFFF4C7,
     ok: 0x23824D, warning: 0x815100, conflict: 0x9B2F35}
 
 SettingsHighContrast() {
@@ -130,6 +130,8 @@ RefreshSettingsContrast() {
     RefreshManagerColors()
     UpdateStartupStatusColor()
     RefreshDiagnosticColors()
+    for header in WT.keyHeaders
+        SetSettingsTextColor(header, WTColors.muted)
     if WT.tabs.Value = 4
         RefreshDiagnostics()
     DllCall("RedrawWindow", "Ptr", WT.settings.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x85)
@@ -154,6 +156,7 @@ RefreshDiagnosticColors() {
 
 InitManagerAppearance() {
     global WT
+    WT.list.OnNotify(-12, DrawManagerRow)
     WT.listHeader := SendMessage(0x101F, 0, 0, WT.list.Hwnd)
     WT.listHeaderFont := DllCall("CreateFontW", "Int", -SettingsScale(12), "Int", 0, "Int", 0, "Int", 0, "Int", 600,
         "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 1, "UInt", 0, "UInt", 0, "UInt", 5, "UInt", 0,
@@ -162,8 +165,28 @@ InitManagerAppearance() {
     RefreshManagerColors()
 }
 
+; NM_CUSTOMDRAW 只使用通知自带的 DC 和行矩形，不在绘制回调中查询列表。
+DrawManagerRow(control, nm) {
+    global WT
+    if WT.uiHighContrast
+        return 0
+    stage := NumGet(nm, 3*A_PtrSize, "UInt")
+    if stage = 1
+        return 0x20
+    if stage = 0x10001
+        return 0x10
+    if stage = 0x10002 {
+        dc := NumGet(nm, 4*A_PtrSize, "Ptr")
+        rect := nm + 5*A_PtrSize
+        bottom := NumGet(rect, 12, "Int")
+        SettingsFill(dc, NumGet(rect, "Int"), bottom-1, NumGet(rect, 8, "Int"), bottom, WTColors.line)
+    }
+    return 0
+}
+
 RefreshManagerColors() {
     global WT
+    DllCall("uxtheme\SetWindowTheme", "Ptr", WT.list.Hwnd, "Str", WT.uiHighContrast ? "" : "Explorer", "Ptr", 0)
     WT.list.Opt(WT.uiHighContrast ? "-Background" : "Background" Format("{:06X}", WTColors.white))
     bg := WT.uiHighContrast ? DllCall("GetSysColor", "Int", 5, "UInt") : SettingsColor(WTColors.white)
     fg := WT.uiHighContrast ? DllCall("GetSysColor", "Int", 8, "UInt") : SettingsColor(WTColors.ink)
@@ -194,19 +217,23 @@ SettingsPaint(hwnd, msg, wp, lp, kind, ref) {
             else if kind = 4
                 PaintKeyField(WT.controls[ref], dc)
             else if kind = 5
-                PaintKeyState(WT.controls[ref], dc)
+                PaintStatus(hwnd, dc, WT.controls[ref].state.Text)
+            else if kind = 10
+                PaintStatus(hwnd, dc, ControlGetText(hwnd), true)
             else if kind = 7
                 PaintSettingsTabs(hwnd, dc, ["概况", "详细信息"], true)
             else if kind = 8
                 PaintSettingsGroup(hwnd, dc)
             else if kind = 6
                 PaintKeyHeading(hwnd, dc)
+            else if kind = 9
+                PaintKeyHelp(hwnd, dc)
         }
         finally DllCall("EndPaint", "Ptr", hwnd, "Ptr", context)
         return 0
     }
     result := DllCall("comctl32\DefSubclassProc", "Ptr", hwnd, "UInt", msg, "Ptr", wp, "Ptr", lp, "Ptr")
-    if (kind = 1 || kind = 4 || kind = 7) && (msg = 7 || msg = 8)
+    if (kind = 1 || kind = 4 || kind = 7 || kind = 9) && (msg = 7 || msg = 8)
         InvalidateSettingsControl(hwnd)
     return result
 }
@@ -240,6 +267,22 @@ PaintSettingsGroup(hwnd, dc) {
     SettingsDrawText(dc, SettingsRect(titleX, 0, width - gap, SettingsScale(16)), title, WTColors.ink, font)
 }
 
+PaintKeyHelp(hwnd, dc) {
+    global WT
+    rect := Buffer(16)
+    DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rect)
+    DllCall("FillRect", "Ptr", dc, "Ptr", rect, "Ptr", SettingsBrush(WTColors.panel))
+    label := ControlGetText(hwnd), font := SettingsFont(hwnd)
+    info := hwnd = WT.startupInfo.Hwnd || hwnd = WT.compatInfo.Hwnd
+    SettingsDrawText(dc, rect, label, info ? WTColors.muted : WTColors.conflict, font, info)
+    if !info {
+        y := NumGet(rect, 12, "Int") - SettingsScale(3)
+        SettingsFill(dc, 0, y, SettingsTextWidth(dc, label, font), y + 1, WTColors.conflict)
+    }
+    if DllCall("GetFocus", "Ptr") = hwnd
+        DllCall("DrawFocusRect", "Ptr", dc, "Ptr", rect)
+}
+
 PaintKeyField(c, dc) {
     global WT
     hwnd := c.display.Hwnd
@@ -248,7 +291,9 @@ PaintKeyField(c, dc) {
     recording := c.state.Text = "录制中"
     focused := DllCall("GetFocus", "Ptr") = hwnd
     hovered := WT.hoverControl = hwnd
-    fill := recording ? WTColors.recording : c.enabled.Value ? (hovered ? WTColors.hover : WTColors.white)
+    pending := SubStr(c.state.Text, 1, 1) = "待"
+    fill := recording ? WTColors.recording : pending ? WTColors.pending
+        : c.enabled.Value ? (hovered ? WTColors.hover : WTColors.white)
         : (hovered ? WTColors.idleKeyHover : WTColors.idleKey)
     edge := recording || focused ? WTColors.accent : hovered ? WTColors.hoverBorder : WTColors.border
     ink := recording ? WTColors.accent : c.enabled.Value && c.key != "" ? WTColors.ink : WTColors.muted
@@ -260,22 +305,29 @@ PaintKeyField(c, dc) {
         DllCall("DrawFocusRect", "Ptr", dc, "Ptr", SettingsRect(3, 3, w - 3, h - 3))
 }
 
-PaintKeyState(c, dc) {
-    hwnd := c.state.Hwnd, rect := Buffer(16)
+PaintStatus(hwnd, dc, state, diagnostic := false) {
+    rect := Buffer(16)
     DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rect)
     DllCall("FillRect", "Ptr", dc, "Ptr", rect, "Ptr", SettingsBrush(WTColors.panel))
-    state := c.state.Text
-    if state = "运行中" {
+    if diagnostic || state = "运行中" {
         d := SettingsScale(15), y := (NumGet(rect, 12, "Int") - d) // 2
-        oldBrush := DllCall("SelectObject", "Ptr", dc, "Ptr", SettingsBrush(WTColors.ok), "Ptr")
+        x := diagnostic ? (NumGet(rect, 8, "Int") - d) // 2 : 0
+        color := state = "ⓘ" ? WTColors.accent : state = "⚠" ? WTColors.conflict : WTColors.ok
+        oldBrush := DllCall("SelectObject", "Ptr", dc, "Ptr", SettingsBrush(color), "Ptr")
         oldPen := DllCall("SelectObject", "Ptr", dc, "Ptr", DllCall("GetStockObject", "Int", 8, "Ptr"), "Ptr")
-        DllCall("Ellipse", "Ptr", dc, "Int", 0, "Int", y, "Int", d, "Int", y + d)
+        DllCall("Ellipse", "Ptr", dc, "Int", x, "Int", y, "Int", x + d, "Int", y + d)
         pen := DllCall("CreatePen", "Int", 0, "Int", Max(1, SettingsScale(2)), "UInt", 0xFFFFFF, "Ptr")
-        if pen {
+        if state = "ⓘ" || state = "⚠" {
+            left := x + (d - SettingsScale(2)) // 2
+            right := left + SettingsScale(2)
+            split := y + SettingsScale(state = "ⓘ" ? 5 : 9)
+            SettingsFill(dc, left, y + SettingsScale(3), right, split, WTColors.white)
+            SettingsFill(dc, left, split + SettingsScale(1.5), right, y + d - SettingsScale(3), WTColors.white)
+        } else if pen {
             DllCall("SelectObject", "Ptr", dc, "Ptr", pen)
-            DllCall("MoveToEx", "Ptr", dc, "Int", SettingsScale(4), "Int", y + SettingsScale(8), "Ptr", 0)
-            DllCall("LineTo", "Ptr", dc, "Int", SettingsScale(6), "Int", y + SettingsScale(10))
-            DllCall("LineTo", "Ptr", dc, "Int", SettingsScale(11), "Int", y + SettingsScale(5))
+            DllCall("MoveToEx", "Ptr", dc, "Int", x + SettingsScale(4), "Int", y + SettingsScale(8), "Ptr", 0)
+            DllCall("LineTo", "Ptr", dc, "Int", x + SettingsScale(6), "Int", y + SettingsScale(10))
+            DllCall("LineTo", "Ptr", dc, "Int", x + SettingsScale(11), "Int", y + SettingsScale(5))
         }
         DllCall("SelectObject", "Ptr", dc, "Ptr", oldPen)
         DllCall("SelectObject", "Ptr", dc, "Ptr", oldBrush)
@@ -344,7 +396,7 @@ PaintSettingsTabs(hwnd, dc, labels, divider := false) {
         y := NumGet(item, 4, "Int") + (active ? 0 : SettingsScale(2))
         color := active ? WTColors.frame : WTColors.border
         SettingsFill(dc, x, y, right, edge, active ? WTColors.panel : WTColors.tab)
-        SettingsFill(dc, x, y, right, y + 1, color)
+        SettingsFill(dc, x, y, right, y + (active ? SettingsScale(2) : 1), active ? WTColors.accent : color)
         SettingsFill(dc, x, y + 1, x + 1, edge, color)
         SettingsFill(dc, right - 1, y + 1, right, edge, color)
         SettingsDrawText(dc, SettingsRect(x, y, right, textEdge), label, active ? WTColors.ink : WTColors.muted, font, true)

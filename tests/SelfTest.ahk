@@ -131,9 +131,9 @@ RunSelfTests() {
         }
         closingHwnd := fixtures[4].hwnd
         SendMessage(0x8002, 0, 0, , "ahk_id " closingHwnd)
-        started := A_TickCount
+        started := UptimeMs()
         PositionWindow(closingHwnd, "center")
-        Assert(A_TickCount - started < 250 && WinWaitClose("ahk_id " closingHwnd, , 1),
+        Assert(UptimeMs() - started < 250 && WinWaitClose("ahk_id " closingHwnd, , 1),
             "定位途中目标关闭不会卡住或报错", results)
         Assert(HideWindow(hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd), "隐藏窗口并写恢复记录", results)
         Assert(!HideWindow(hwnd) && WT.windows.Count = 1, "重复隐藏不覆盖记录", results)
@@ -147,6 +147,29 @@ RunSelfTests() {
         WaitForRestores()
         Assert(DllCall("IsWindowVisible", "Ptr", hwnd) && WT.windows.Count = 0,
             "从磁盘记录恢复", results)
+        for position in [1, 2, 3] {
+            Assert(HideWindow(hwnd, false), "准备部分损坏记录 " position, results)
+            valid := FileRead(WT.journal)
+            other := fixtures[2].hwnd
+            Assert(HideWindow(other, false), "准备错误令牌窗口 " position, results)
+            otherRecord := WT.windows[other]
+            wrong := other "|" (otherRecord.token = 1 ? 2 : 1) "`n"
+            bad := "18446744073709551617|1`r`n"
+            raw := position = 1 ? bad valid wrong : position = 2 ? wrong bad valid : valid wrong bad
+            FileOpen(WT.journal, "w", "UTF-8-RAW").Write(raw)
+            WT.windows := Map()
+            Assert(Throws(RecoverWindows) && WT.recoveryBlocked, "损坏时进入保护状态 " position, results)
+            WaitForRestores()
+            Assert(!WT.windows.Count && DllCall("IsWindowVisible", "Ptr", hwnd)
+                && !DllCall("IsWindowVisible", "Ptr", other)
+                && FileRead(WT.journal) == raw && FileGetSize(WT.journal) = StrLen(raw)
+                && !HideWindow(hwnd, false), "恢复有效项并原样保留损坏文件 " position, results)
+            WT.windows[other] := otherRecord
+            RestoreWindow(other, false)
+            WaitForRestores()
+            WT.recoveryBlocked := false
+            SaveJournal()
+        }
         crashJournal := A_ScriptDir "\tests\crash.hidden"
         crashReady := A_ScriptDir "\tests\crash.ready"
         if FileExist(crashReady)
@@ -201,22 +224,22 @@ RunSelfTests() {
         stalledGeometry := PhysicalGeometry(hwnd)
         beforeDpi := DllCall("GetThreadDpiAwarenessContext", "Ptr")
         beforeCritical := A_IsCritical
-        started := A_TickCount
-        Assert(PositionWindow(hwnd, "center") = false && A_TickCount - started < 250,
+        started := UptimeMs()
+        Assert(PositionWindow(hwnd, "center") = false && UptimeMs() - started < 250,
             "无响应定位有界返回且不提交移动", results)
         Assert(DllCall("AreDpiAwarenessContextsEqual", "Ptr", beforeDpi,
             "Ptr", DllCall("GetThreadDpiAwarenessContext", "Ptr")) && A_IsCritical = beforeCritical,
             "定位超时恢复线程 DPI 和 Critical 状态", results)
-        started := A_TickCount
+        started := UptimeMs()
         PositionWindow(fixtures[2].hwnd, "center")
-        Assert(A_TickCount - started < 250, "卡住一个窗口仍可定位另一个", results)
-        started := A_TickCount
-        Assert(RestoreWindow(hwnd, false) && A_TickCount - started < 500,
+        Assert(UptimeMs() - started < 250, "卡住一个窗口仍可定位另一个", results)
+        started := UptimeMs()
+        Assert(RestoreWindow(hwnd, false) && UptimeMs() - started < 500,
             "无响应窗口恢复请求不阻塞主线程", results)
         HideWindow(fixtures[2].hwnd)
         RestoreWindow(fixtures[2].hwnd, false)
-        deadline := A_TickCount + 1000
-        while WT.windows.Has(fixtures[2].hwnd) && A_TickCount < deadline {
+        deadline := UptimeMs() + 1000
+        while WT.windows.Has(fixtures[2].hwnd) && UptimeMs() < deadline {
             Sleep(20)
             PollRestores()
         }
@@ -253,6 +276,20 @@ RunSelfTests() {
         definition := StartupDefinition(service, StartupSID(), A_IsCompiled ? A_ScriptFullPath : A_AhkPath)
         path := definition.Actions.Item(1).Path
         Assert(StartupIssues(definition, path) = "", "正常任务定义通过健康检查", results)
+        definition.Triggers.Item(1).Delay := "PT1H"
+        Assert(InStr(StartupIssues(definition, path), "延迟"), "识别登录延迟异常", results)
+        definition.Triggers.Item(1).Delay := "PT10S"
+        definition.Settings.ExecutionTimeLimit := "PT1H"
+        Assert(InStr(StartupIssues(definition, path), "时限"), "识别执行时限异常", results)
+        definition.Settings.ExecutionTimeLimit := "PT0S"
+        definition.Settings.DisallowStartIfOnBatteries := true
+        Assert(InStr(StartupIssues(definition, path), "无法启动"), "识别电池启动限制", results)
+        definition.Settings.DisallowStartIfOnBatteries := false
+        definition.Settings.StopIfGoingOnBatteries := true
+        Assert(InStr(StartupIssues(definition, path), "会停止"), "识别电池停止策略", results)
+        definition.Settings.StopIfGoingOnBatteries := false
+        definition.Actions.Item(1).WorkingDirectory := A_Temp
+        Assert(InStr(StartupIssues(definition, path), "工作目录"), "识别存在但错误的工作目录", results)
         definition.Triggers.Item(1).Enabled := false
         Assert(InStr(StartupIssues(definition, path), "触发器"), "识别已停用登录触发器", results)
         definition.Actions.Item(1).Path := A_ScriptDir "\does-not-exist.exe"
@@ -322,8 +359,13 @@ RunSelfTests() {
         Assert(WT.keys[5] = "" && WT.configuredKeys[5] = "^!+F5", "运行状态与用户配置分离", results)
         Assert(SaveSettings(ControlsFor(WT.configuredKeys), status)
             && IniRead(WT.ini, "Hotkeys", "Vertical") = "^!+F5", "临时冲突后保存不丢配置", results)
+        kept := WT.bindings.Clone()
+        RetryConfiguredKeys()
+        Assert(WT.keyErrors.Has(5), "占用仍在时保留失败项", results)
         DllCall("UnregisterHotKey", "Ptr", blocker.Hwnd, "Int", 902)
         RetryConfiguredKeys()
+        for signature, binding in kept
+            Assert(WT.bindings[signature] = binding, "重新检测复用已生效绑定 " signature, results)
         Assert(WT.keys[5] = "^!+F5" && !WT.keyErrors.Count, "释放占用后可重试恢复原快捷键", results)
         controls := ControlsFor(TestKeys())
         SaveSettings(controls, status)
@@ -341,6 +383,7 @@ RunSelfTests() {
         WT.processOption.Value := true, WT.timeOption.Value := true
         Assert(ApplySettings(true) && !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd),
             "确定应用后关闭设置", results)
+        expectedHeights := [304, 268, 416, 292, 248]
         footerAligned := true
         for page in [1, 2, 3, 4, 5] {
             OpenSettings(page - 1)
@@ -351,7 +394,7 @@ RunSelfTests() {
                 row.Push(WT.keyStatus)
             if page = 1
                 row.Push(WT.summary, WT.restoreSelectedButton, WT.restoreAllButton)
-            footerAligned := footerAligned && width = 528 && height = [304, 284, 416, 292, 232][page]
+            footerAligned := footerAligned && width = 528 && height = expectedHeights[page]
             for member in row {
                 member.GetPos(, &rowY, , &rowHeight)
                 footerAligned := footerAligned && member.Visible && height - rowY = 39 && rowHeight = 24
@@ -364,6 +407,10 @@ RunSelfTests() {
         WT.settings.GetClientPos(,, &clientWidth, &clientHeight)
         lastKey.display.GetPos(, &lastY, , &rowHeight)
         WT.winF11Option.GetPos(, &compatY)
+        WT.keyHeaders[2].GetPos(&headerX, &headerY, &headerW, &headerH)
+        firstKey.display.GetPos(&fieldX, &fieldY, &fieldW)
+        Assert(WT.keyHeaders[2].Visible && headerX = fieldX && headerW = fieldW
+            && headerY + headerH <= fieldY && WT.compatInfo.Visible, "快捷键列标题与键位框对齐，兼容说明可见", results)
         Assert(clientWidth = 528 && clientHeight = 416 && lastY + rowHeight < compatY,
             "十项快捷键及兼容选项同屏且互不重叠", results)
         SendMessage(0xF5, 0, 0, firstKey.display.Hwnd)
@@ -399,6 +446,7 @@ RunSelfTests() {
         FillSettings(xboxKeys)
         Assert(WT.xboxSettings.Visible && WT.winF11Option.Visible, "识别其他功能的 Win+F11 键位", results)
         OpenSettings(3)
+        Assert(!WT.compatInfo.Visible && !WT.keyHeaders[1].Visible, "离开快捷键页隐藏列标题及兼容说明", results)
         Assert(!WT.xboxSettings.Visible, "诊断页不显示 Xbox 设置入口", results)
         OpenSettings(2)
         Assert(WT.xboxSettings.Visible, "切回快捷键页恢复 Xbox 设置入口", results)
@@ -474,6 +522,14 @@ RunSelfTests() {
             "外部停用自启后同步未编辑的勾选，不产生待保存修改", results)
         SyncStartupChoice(true)
         Assert(WT.startupBaseline && WT.startupEnable.Value, "外部启用自启后同步未编辑的勾选", results)
+        OpenSettings(1)
+        ResetSettingsPage()
+        Assert(WT.startupEnable.Value && !WT.configButtons[4].Enabled && InStr(WT.keyStatus.Text, "无需应用"),
+            "恢复默认尊重只读自启且提示与按钮一致", results)
+        OpenSettings(2)
+        StartRecording(WT.controls[1])
+        ShowManager()
+        Assert(!WT.recorder && WT.controls[1].state.Text != "录制中", "从外部入口切页立即结束录制", results)
         RefreshStartup(true)
         OpenSettings(4)
         Assert(!WT.resetButton.Enabled, "关于页禁用恢复默认", results)
@@ -520,6 +576,13 @@ RunSelfTests() {
         WT.timeOption.Value := !WT.showTime
         Assert(ConfirmLeaveSettings("Save") && !HasUnsavedSettings(),
             "退出与关闭共用保存流程", results)
+        OpenSettings(1)
+        WT.keyStatus.Text := "已保存并生效。"
+        OpenSettings(2)
+        WT.timeOption.Value := !WT.showTime
+        OpenSettings(1)
+        Assert(WT.keyStatus.Text = "有未应用的修改" && WT.configButtons[4].Enabled, "切页后待应用优先于旧成功信息", results)
+        ConfirmLeaveSettings("Discard")
         workingDirectory := A_WorkingDir
         try {
             SetWorkingDir(A_Temp)
@@ -534,9 +597,24 @@ RunSelfTests() {
         WT.settings.GetClientPos(,, &width, &height)
         Assert(width = 528 && height = 292 && WT.diagnosticValues[1].Visible && !WT.diagnostics.Visible,
             "诊断页采用紧凑客户区并默认展示概况", results)
+        secret := "C:\Users\PrivateName\私人窗口.txt"
+        originalError := WT.lastError
+        WT.lastError := secret
+        RefreshDiagnostics()
+        Assert(InStr(WT.diagnostics.Value, secret) && !InStr(SafeDiagnostics(), "PrivateName")
+            && !InStr(SafeDiagnostics(), "私人窗口") && !InStr(SafeDiagnostics(), ":\")
+            && InStr(SafeDiagnostics(), WT.version), "脱敏信息仅含允许字段", results)
+        WT.lastError := originalError
+        RefreshDiagnostics()
         WT.diagnosticTabs.Value := 2
         ShowDiagnosticView()
+        Assert(HideWindow(hwnd, false) && InStr(WT.diagnosticValues[5].Text, "1 个已收起"), "诊断页实时同步收起数量", results)
+        RestoreAll(false)
+        WaitForRestores()
+        Assert(InStr(WT.diagnosticValues[5].Text, "0 个已收起"), "诊断页实时同步恢复数量", results)
         SendMessage(0xB1, 0, 2, WT.diagnostics.Hwnd)
+        RefreshDiagnostics()
+        Assert(SendMessage(0xB0, 0, 0, WT.diagnostics.Hwnd) = 0x20000, "诊断内容未变化时保留选区", results)
         Assert(WT.diagnostics.Visible && !WT.diagnosticValues[1].Visible
             && SendMessage(0xB0, 0, 0, WT.diagnostics.Hwnd) = 0x20000
             && InStr(WT.diagnostics.Value, WT.log), "详细信息可选取且保留实际日志路径", results)
@@ -545,13 +623,18 @@ RunSelfTests() {
         Assert(WT.keyStatus.Text = "快捷键页测试提示", "切回页面保留本页提示", results)
         Assert(!WT.releaseButton.Visible, "其他页隐藏关于页的发布页按钮", results)
         OpenSettings(4)
+        ShowLicense()
+        Assert(SendMessage(0xB0, 0, 0, WT.licenseText.Hwnd) = 0, "许可证打开时正文未选中", results)
+        WT.licenseGui.Hide()
+        Assert(WT.versionLabel.Visible && WT.versionLabel.Text = WT.version, "关于页单独显示运行版本", results)
+        Assert(WT.aboutIcon.Visible && FileExist(AppIconPath()), "关于页实际加载程序图标", results)
         WT.updateButton.GetPos(&updateX, &updateY)
         WT.releaseButton.GetPos(&releaseX, &releaseY)
         WT.updateStatus.GetPos(, &feedbackY)
         Assert(WT.releaseButton.Visible && updateY = releaseY && updateX < releaseX && feedbackY > releaseY,
             "检查前已并排显示更新和发布页按钮，反馈在下方", results)
         WT.settings.GetClientPos(,, &width, &height)
-        Assert(width = 528 && height = 232 && WT.updateButton.Visible, "关于页采用紧凑客户区并保留更新入口", results)
+        Assert(width = 528 && height = 248 && WT.updateButton.Visible, "关于页采用紧凑客户区并保留更新入口", results)
         WT.updateRequest := {Status: 200, ResponseText: '{"tag_name":"v9.9.9"}'}
         FinishUpdateCheck()
         Assert(InStr(WT.updateStatus.Text, "9.9.9") && WT.releaseButton.Visible && WT.updateButton.Enabled,
@@ -572,6 +655,20 @@ RunSelfTests() {
             WT.windows[-100000 - A_Index] := {title: "测试窗口 " A_Index}
         WT.snapshot := ""
         ShowManager()
+        Assert(ManagerColumnsFit(), "垂直滚动条出现时默认列宽铺满", results)
+        Loop 65
+            WT.icons["test-" A_Index] := 0
+        WT.windows[-100001].title := "更新"
+        RefreshManager()
+        Assert(WT.icons.Count >= 65, "非空列表保留程序图标缓存", results)
+        WT.windows := Map()
+        RefreshManager()
+        Assert(ManagerColumnsFit(), "垂直滚动条消失后标题列补足空间", results)
+        Assert(!WT.icons.Count && !DllCall("comctl32\ImageList_GetImageCount", "Ptr", WT.imageList),
+            "空列表回收过大的程序图标缓存", results)
+        Loop 40
+            WT.windows[-100000 - A_Index] := {title: "测试窗口 " A_Index}
+        RefreshManager()
         WT.list.Modify(25, "Select Focus")
         selectedHandle := Integer(WT.list.GetText(25, 2))
         SendMessage(0x1013, 24, 0, WT.list.Hwnd)
@@ -612,7 +709,7 @@ RunSelfTests() {
             DllCall("GetWindowRect", "Ptr", WT.tabs.Hwnd, "Ptr", navRect)
             DllCall("GetWindowRect", "Ptr", WT.settingsPane.Hwnd, "Ptr", paneRect)
             frameAligned := frameAligned && NumGet(navRect, 12, "Int") = NumGet(paneRect, 4, "Int")
-                && NumGet(paneRect, 12, "Int") - NumGet(paneRect, 4, "Int") = SettingsScale([259, 239, 371, 247, 187][page + 1])
+                && NumGet(paneRect, 12, "Int") - NumGet(paneRect, 4, "Int") = SettingsScale(expectedHeights[page + 1] - 36 - 9)
         }
         Assert(frameAligned, "反复切换五页时标签与页框相接且页框高度同步", results)
         OpenSettings(2)
@@ -660,6 +757,7 @@ RunSelfTests() {
         WT.showProcess := false, WT.showTime := false
         ApplyListPreferences()
         width := SendMessage(0x101D, 0, 0, WT.list.Hwnd)
+        Assert(ManagerColumnsFit(), "仅显示标题时无预留空列", results)
         Assert(width > Round(470 * A_ScreenDPI / 96), "隐藏附属列后标题填满", results)
         WT.showProcess := true, WT.showTime := true
         ApplyListPreferences()
@@ -775,10 +873,19 @@ PlaceFixtureOnMonitor(hwnd, index) {
     }
 }
 
+ManagerColumnsFit() {
+    global WT
+    rect := Buffer(16), total := 0
+    DllCall("GetClientRect", "Ptr", WT.list.Hwnd, "Ptr", rect)
+    Loop 4
+        total += SendMessage(0x101D, A_Index - 1, 0, WT.list.Hwnd)
+    return total = NumGet(rect, 8, "Int")
+}
+
 WaitForRestores() {
     global WT
-    deadline := A_TickCount + 4000
-    while WT.pendingRestore.Count && A_TickCount < deadline {
+    deadline := UptimeMs() + 4000
+    while WT.pendingRestore.Count && UptimeMs() < deadline {
         Sleep(20)
         PollRestores()
     }

@@ -1,9 +1,10 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
 ; Copyright (C) 2026 JimmeYoumu
 #Include SettingsAppearance.ahk
+#Include SettingsViewport.ahk
 
 global WTSettingsLayout := {frameTop: 36, frameBottomMargin: 9, footerPadding: 6, footerButtonHeight: 24,
-    pageHeights: [304, 284, 416, 292, 232]}
+    pageHeights: [304, 268, 416, 292, 248]}
 
 ShowSettings(*) {
     OpenSettings(1)
@@ -58,6 +59,9 @@ OpenSettings(page := 1) {
         OnMessage(0x20A, SettingsWheel)
         WT.pageMessages := Map(), WT.statusPage := 0
     }
+    ; 托盘和第二实例直接设置标签值，不会触发 Change 事件。
+    if page != 2
+        CancelRecording()
     ; 已打开时保留尚未应用的编辑。
     ResetSettingsViewport()
     if !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd) {
@@ -72,26 +76,31 @@ OpenSettings(page := 1) {
     }
     WT.tabs.Value := page + 1
     UpdateSettingsFooter()
-    RefreshDiagnostics()
-    RefreshManager()
+    if WT.tabs.Value = 4
+        RefreshDiagnostics()
     ShowSettingsLayout()
 }
 
 CreateGeneralPage(g) {
     global WT
-    AddSettingsGroup(g, "x17 y46 w494 h84", "登录启动")
-    WT.startupEnable := g.AddCheckbox("x29 y61 w247 h21", "登录时以管理员身份启动")
-    WT.startupStatus := g.AddText("x278 y61 w136 h21 +0x200", "")
-    g.AddButton("x29 y90 w78 h24", "重新检测").OnEvent("Click", (*) => RefreshStartup())
-    WT.startupRepair := g.AddButton("x417 y60 w83 h24 Hidden", "立即修复")
+    AddSettingsGroup(g, "x17 y46 w494 h68", "登录启动")
+    WT.startupInfo := g.AddButton("x205 y61 w23 h21", "ⓘ")
+    WT.startupInfo.OnEvent("Click", (*) => MsgBox(StartupHelpText(), "WindowTool", "Owner" WT.settings.Hwnd))
+    SubclassSettingsControl(WT.startupInfo, 9)
+    WT.startupEnable := g.AddCheckbox("x29 y61 w176 h21", "登录时以管理员身份启动")
+    WT.startupStatus := g.AddText("x239 y61 w169 h21 +0x200", "")
+    g.AddButton("x417 y60 w83 h24", "重新检测").OnEvent("Click", (*) => RefreshStartup())
+    WT.startupRepair := g.AddButton("x417 y86 w83 h23 Hidden", "立即修复")
     WT.startupRepair.OnEvent("Click", (*) => (ChangeStartup(true), SettingsOptionChanged()))
-    WT.startupNote := g.AddText("x118 y88 w382 h34", "")
-    AddSettingsGroup(g, "x17 y137 w494 h45", "窗口列表")
-    WT.processOption := g.AddCheckbox("x29 y152 w178 h22", "显示所属程序")
-    WT.timeOption := g.AddCheckbox("x215 y152 w178 h22", "显示收起时间")
-    AddSettingsGroup(g, "x17 y190 w494 h47", "配置文件")
-    g.AddButton("x29 y205 w101 h24", "打开配置目录").OnEvent("Click", (*) => Run('explorer.exe "' A_ScriptDir '"'))
-    g.AddText("x141 y206 w359 h22 +0x200", "升级时保留配置与窗口恢复记录")
+    WT.startupNote := g.AddText("x29 y86 w382 h22 +0x200", "")
+    AddSettingsGroup(g, "x17 y121 w494 h45", "窗口列表")
+    WT.processOption := g.AddCheckbox("x29 y136 w178 h22", "显示所属程序")
+    WT.timeOption := g.AddCheckbox("x215 y136 w178 h22", "显示收起时间")
+    AddSettingsGroup(g, "x17 y174 w494 h47", "配置文件")
+    SplitPath(WT.ini, &filename)
+    g.AddEdit("x29 y189 w279 h24 ReadOnly -Multi", filename)
+    g.AddButton("x318 y189 w86 h24", "打开文件").OnEvent("Click", (*) => OpenLocalFile(WT.ini))
+    g.AddButton("x414 y189 w86 h24", "打开目录").OnEvent("Click", (*) => Run('explorer.exe "' A_ScriptDir '"'))
     for control in [WT.startupEnable, WT.processOption, WT.timeOption]
         control.OnEvent("Click", SettingsOptionChanged)
 }
@@ -101,7 +110,12 @@ CreateHotkeyPage(g) {
     WT.controls := []
     WT.controls.Length := Actions().Length
     WT.keyHints := Map()
-    y := 45
+    WT.keyHeaders := [g.AddText("x20 y40 w150 h18 +0x200", "操作"),
+        g.AddText("x177 y40 w215 h18 Center +0x200", "快捷键 · 点击录制"),
+        g.AddText("x407 y40 w100 h18 +0x200", "状态")]
+    for header in WT.keyHeaders
+        SetSettingsTextColor(header, WTColors.muted)
+    y := 59
     ; 显示按 F10 / F11 / F12 排列，索引仍对应原配置。
     for row, i in [1, 2, 3, 6, 5, 4, 7, 8, 9, 10] {
         if row = 1 || row = 4 || row = 7 {
@@ -115,8 +129,9 @@ CreateHotkeyPage(g) {
         enabled := g.AddCheckbox("x20 y" y " w150 h21", Actions()[i].label)
         display := g.AddButton("x177 y" y " w215 h21", "未设置")
         state := g.AddText("x407 y" y " w100 h21 +0x300", "")
-        help := g.AddButton("x403 y" y " w108 h21 Hidden", "Win+F11 被占用")
+        help := g.AddButton("x407 y" y " w76 h21 Hidden", "被占用 ›")
         help.OnEvent("Click", ShowXboxShortcutHelp)
+        SubclassSettingsControl(help, 9)
         c := {enabled: enabled, display: display, state: state, help: help, key: ""}
         WT.controls[i] := c
         WT.keyHints[display.Hwnd] := c, WT.keyHints[state.Hwnd] := c
@@ -126,11 +141,14 @@ CreateHotkeyPage(g) {
         display.OnEvent("Click", ActivateKeyField.Bind(c))
         y += 23
         if row = 3 || row = 6
-            y += 5
+            y += 2
     }
-    WT.winF11Option := g.AddCheckbox("x20 y348 w380 h21", "Win+F11 兼容模式（可能拦截 Xbox 快捷键）")
+    WT.winF11Option := g.AddCheckbox("x20 y349 w135 h21", "Win+F11 兼容模式")
     WT.winF11Option.OnEvent("Click", SettingsOptionChanged)
-    WT.xboxSettings := g.AddButton("x404 y347 w106 h23 Hidden", "Xbox 设置…")
+    WT.compatInfo := g.AddButton("x157 y349 w23 h21", "ⓘ")
+    WT.compatInfo.OnEvent("Click", ShowXboxShortcutHelp)
+    SubclassSettingsControl(WT.compatInfo, 9)
+    WT.xboxSettings := g.AddButton("x404 y348 w106 h23 Hidden", "Xbox 设置…")
     WT.xboxSettings.OnEvent("Click", ShowXboxShortcutHelp)
 }
 
@@ -142,11 +160,15 @@ CreateDiagnosticsPage(g) {
     SubclassSettingsControl(WT.diagnosticTabs, 7)
     SetSettingsTabPadding(WT.diagnosticTabs.Hwnd)
     WT.diagnosticTabs.OnEvent("Change", ShowDiagnosticView)
-    WT.diagnosticOverview := Map(), WT.diagnosticValues := []
+    WT.diagnosticOverview := Map(), WT.diagnosticValues := [], WT.diagnosticIcons := []
     for index, label in ["运行权限", "快捷键", "托盘图标", "登录启动", "窗口恢复"] {
         y := 78 + (index - 1) * 27
         title := g.AddText("x20 y" y " w90 h22 +0x200", label)
-        value := g.AddText("x114 y" y " w219 h22 +0x4300", "")
+        icon := g.AddText("x108 y" y " w22 h22 Center +0x200", "")
+        WT.diagnosticIcons.Push(icon)
+        SubclassSettingsControl(icon, 10)
+        WT.diagnosticOverview[icon.Hwnd] := icon
+        value := g.AddText("x134 y" y " w199 h22 +0x4300", "")
         WT.diagnosticOverview[title.Hwnd] := title, WT.diagnosticOverview[value.Hwnd] := value
         WT.diagnosticValues.Push(value)
     }
@@ -164,28 +186,48 @@ CreateDiagnosticsPage(g) {
     RefreshDiagnosticColors()
     g.AddButton("x20 y224 w76 h23", "刷新状态").OnEvent("Click", RefreshDiagnosticsPage)
     g.AddButton("x104 y224 w76 h23", "打开日志").OnEvent("Click", (*) => OpenLocalFile(WT.log))
+    g.AddButton("x396 y224 w114 h23", "复制脱敏信息").OnEvent("Click", CopySafeDiagnostics)
     g.AddButton("x188 y224 w102 h23", "打开配置目录").OnEvent("Click", (*) => Run('explorer.exe "' A_ScriptDir '"'))
 }
 
 CreateAboutPage(g) {
     global WT
-    g.SetFont("s10 w600")
-    g.AddText("x20 y46 w287 h23 +0x200", "WindowTool " WT.version)
+    if FileExist(AppIconPath())
+        WT.aboutIcon := g.AddPicture("x29 y53 w60 h60 Icon1", AppIconPath())
+    g.SetFont("s11 w600")
+    g.AddText("x100 y43 w400 h23 +0x200", "WindowTool")
     g.SetFont("s9 w400")
-    g.AddButton("x338 y46 w79 h23", "项目主页").OnEvent("Click", (*) => Run("https://github.com/Jimme/WindowTool"))
-    g.AddButton("x425 y46 w85 h23", "查看许可证").OnEvent("Click", ShowLicense)
-    g.AddText("x20 y70 w490 h19 +0x200", "快捷键定位窗口、收起到托盘管理、随时恢复。")
-    g.AddText("x20 y90 w490 h18 +0x200", "GPL-2.0-or-later  ·  Copyright © 2026 JimmeYoumu")
-    AddSettingsGroup(g, "x17 y110 w494 h78", "版本更新")
-    WT.updateButton := g.AddButton("x29 y131 w95 h21", "检查更新")
+    WT.versionLabel := g.AddText("x100 y66 w400 h17 +0x200", WT.version)
+    g.AddText("x100 y83 w400 h17 +0x200", "GPL-2.0-or-later  ·  © 2026 JimmeYoumu")
+    g.AddLink("x100 y101 w400 h22", '<a href="https://github.com/Jimme/WindowTool">项目主页</a>　'
+        . '<a href="https://github.com/Jimme/WindowTool/blob/main/CHANGELOG.md">更新记录</a>　'
+        . '<a href="https://github.com/Jimme/WindowTool/issues">反馈问题</a>　<a id="license">查看许可证</a>')
+        .OnEvent("Click", AboutLink)
+    AddSettingsGroup(g, "x17 y126 w494 h78", "版本更新")
+    WT.updateButton := g.AddButton("x29 y147 w95 h21", "检查更新")
     WT.updateButton.OnEvent("Click", CheckForUpdates)
-    WT.releaseButton := g.AddButton("x132 y131 w95 h21", "打开发布页")
+    WT.releaseButton := g.AddButton("x132 y147 w95 h21", "打开发布页")
     WT.releaseButton.OnEvent("Click", (*) => Run("https://github.com/Jimme/WindowTool/releases"))
-    WT.updateStatus := g.AddText("x29 y155 w469 h32 +0x100", "手动检查 GitHub 正式版，不自动下载或安装。")
+    WT.updateStatus := g.AddText("x29 y171 w469 h32 +0x100", "手动检查 GitHub 正式版，不自动下载或安装。")
+}
+
+AboutLink(control, idOrUrl, *) {
+    if idOrUrl = "license"
+        ShowLicense()
+    else if InStr(idOrUrl, "https://github.com/Jimme/WindowTool") = 1
+        Run(idOrUrl)
+}
+
+ClearConfigMessages() {
+    global WT
+    WT.pageMessages[2] := "", WT.pageMessages[3] := ""
+    if WT.statusPage = 2 || WT.statusPage = 3
+        WT.keyStatus.Text := ""
 }
 
 SettingsOptionChanged(*) {
     global WT
+    ClearConfigMessages()
     WT.keyStatus.Text := HasUnsavedSettings() ? "有未应用的修改" : ""
     RefreshKeyStates()
 }
@@ -238,167 +280,21 @@ ShowSettingsLayout(activate := true) {
     WT.settingsPlaced := true
     ; 先按目标页面定尺寸，再显示该页控件，防止原生控件在旧布局中重绘。
     ShowSettingsPageControls()
+    ; 列表不可见时 Windows 可能延后更新滚动条，显示后再按实际客户区校正。
+    if WT.tabs.Value = 1
+        FitManagerColumns()
     FitSettingsToWorkArea()
     ; 尺寸和可见性全部就绪后，重画父窗口与子控件，清除旧尺寸留下的像素。
     DllCall("RedrawWindow", "Ptr", WT.settings.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
 }
 
-SettingsSizingDone(wParam, lParam, msg, hwnd) {
-    global WT
-    if IsSet(WT) && WT.settings && hwnd = WT.settings.Hwnd
-        SetTimer(FitSettingsToWorkArea, -1)
-}
-
-FitSettingsToWorkArea() {
-    global WT
-    if !IsSet(WT) || !WT.settings || !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd)
-        return
-    hwnd := WT.settings.Hwnd, target := "ahk_id " hwnd
-    ResetSettingsViewport()
-    WT.settings.GetClientPos(,, &clientW, &clientH)
-    WinGetPos(&x, &y, &currentWidth, &currentHeight, target)
-    width := currentWidth + SettingsScale(528 - clientW)
-    height := currentHeight + SettingsScale(WTSettingsLayout.pageHeights[WT.tabs.Value] - clientH)
-    if GetWorkArea(hwnd, &left, &top, &right, &bottom) {
-        ; 只缺高度时给垂直滚动条留宽，避免无谓增加横向滚动。
-        if height > bottom - top
-            width += DllCall("GetSystemMetrics", "Int", 2)
-        if width > right - left
-            height += DllCall("GetSystemMetrics", "Int", 3)
-        fittedWidth := Min(width, right - left), fittedHeight := Min(height, bottom - top)
-        fittedX := Min(Max(x, left), right - fittedWidth), fittedY := Min(Max(y, top), bottom - fittedHeight)
-        if fittedX != x || fittedY != y || fittedWidth != currentWidth || fittedHeight != currentHeight
-            WinMove(fittedX, fittedY, fittedWidth, fittedHeight, target)
-    }
-    LayoutSettingsViewport()
-}
-
-LayoutSettingsViewport() {
-    global WT
-    hwnd := WT.settings.Hwnd, page := WT.tabs.Value
-    height := WTSettingsLayout.pageHeights[page]
-    WT.settings.GetClientPos(,, &w, &h)
-    if w < 528 || h < height {
-        ; 一根滚动条可能使另一方向的空间也不足。
-        Loop 2 {
-            DllCall("ShowScrollBar", "Ptr", hwnd, "Int", 0, "Int", w < 528)
-            DllCall("ShowScrollBar", "Ptr", hwnd, "Int", 1, "Int", h < height)
-            WT.settings.GetClientPos(,, &w, &h)
-        }
-        items := []
-        for ctrl in WT.pageControls[page] {
-            footer := page = 1 && (ctrl = WT.restoreSelectedButton || ctrl = WT.restoreAllButton || ctrl = WT.summary)
-            items.Push(ViewportItem(ctrl, footer))
-        }
-        for ctrl in [WT.closeButton, WT.keyStatus, WT.configButtons*]
-            items.Push(ViewportItem(ctrl, true))
-        items.Push(ViewportItem(WT.tabs, false))
-        WT.viewport := {items: items, x: 0, y: 0, maxX: Max(0,528-w), maxY: Max(0,height-h),
-            h: h, page: page, focus: 0}
-        for axis, size in [528, height] {
-            visible := axis = 1 ? w : h
-            if visible >= size
-                continue
-            info := Buffer(28, 0)
-            NumPut("UInt", 28, "UInt", 7, "Int", 0, "Int", size-1, "UInt", visible, info)
-            DllCall("SetScrollInfo", "Ptr", hwnd, "Int", axis-1, "Ptr", info, "Int", true)
-        }
-        MoveSettingsViewport(0, 0)
-    }
-    SizeSettingsFrame(Max(1, Min(height,h) - WTSettingsLayout.frameBottomMargin - WTSettingsLayout.frameTop))
-}
-
-ViewportItem(ctrl, footer) {
-    ctrl.GetPos(&x, &y, &w, &h)
-    return {ctrl: ctrl, x: x, y: y, w: w, h: h, footer: footer}
-}
-
-ResetSettingsViewport() {
-    global WT
-    if !HasProp(WT, "viewport") || !WT.viewport
-        return
-    for item in WT.viewport.items {
-        item.ctrl.Move(item.x, item.y)
-        DllCall("SetWindowRgn", "Ptr", item.ctrl.Hwnd, "Ptr", 0, "Int", false)
-    }
-    WT.viewport := 0
-    DllCall("ShowScrollBar", "Ptr", WT.settings.Hwnd, "Int", 3, "Int", false)
-}
-
-MoveSettingsViewport(x, y) {
-    global WT
-    v := WT.viewport
-    v.x := Min(v.maxX, Max(0,x)), v.y := Min(v.maxY, Max(0,y))
-    top := WTSettingsLayout.frameTop, bottom := SettingsFooterTop(v.page) - v.maxY
-    for item in v.items {
-        cy := item.y - (item.footer ? v.maxY : item.ctrl = WT.tabs ? 0 : v.y)
-        item.ctrl.Move(item.x - v.x, cy)
-        if item.footer || item.ctrl = WT.tabs
-            continue
-        ; 区域交给系统持有，避免滚动的内容盖住标签与固定页脚。
-        start := Max(0,top-cy), end := Max(start,Min(item.h,bottom-cy))
-        region := DllCall("CreateRectRgn", "Int", 0, "Int", SettingsScale(start),
-            "Int", SettingsScale(item.w), "Int", SettingsScale(end), "Ptr")
-        if !DllCall("SetWindowRgn", "Ptr", item.ctrl.Hwnd, "Ptr", region, "Int", true)
-            DllCall("DeleteObject", "Ptr", region)
-    }
-    for axis, pos in [v.x,v.y]
-        DllCall("SetScrollPos", "Ptr", WT.settings.Hwnd, "Int", axis-1, "Int", pos, "Int", true)
-}
-
-SettingsScroll(wp, lp, msg, hwnd) {
-    global WT
-    if lp || !HasProp(WT, "viewport") || !WT.viewport || hwnd != WT.settings.Hwnd
-        return
-    v := WT.viewport, horizontal := msg = 0x114
-    pos := horizontal ? v.x : v.y, limit := horizontal ? v.maxX : v.maxY
-    step := horizontal ? 100 : Max(23,v.h-90)
-    switch wp & 0xFFFF {
-        case 0: pos -= 23
-        case 1: pos += 23
-        case 2: pos -= step
-        case 3: pos += step
-        case 4,5: pos := wp >> 16
-        case 6: pos := 0
-        case 7: pos := limit
-        default: return
-    }
-    MoveSettingsViewport(horizontal ? pos : v.x, horizontal ? v.y : pos)
-    return 0
-}
-
-SettingsWheel(wp, lp, msg, hwnd) {
-    global WT
-    if !HasProp(WT, "viewport") || !WT.viewport || !WT.viewport.maxY || hwnd != WT.settings.Hwnd
-        return
-    v := WT.viewport
-    MoveSettingsViewport(v.x, v.y + ((wp >> 16) & 0x8000 ? 46 : -46))
-    return 0
-}
-
-RevealSettingsFocus() {
-    global WT
-    if !HasProp(WT, "viewport") || !WT.viewport
-        return
-    v := WT.viewport, focus := DllCall("GetFocus", "Ptr")
-    if focus = v.focus
-        return
-    v.focus := focus
-    for item in v.items {
-        if item.ctrl.Hwnd != focus
-            continue
-        x := Min(item.x, Max(v.x,item.x + item.w - (528-v.maxX)))
-        y := item.footer || item.ctrl = WT.tabs ? v.y
-            : Min(item.y-WTSettingsLayout.frameTop, Max(v.y,item.y+item.h-SettingsFooterTop(v.page)+v.maxY))
-        MoveSettingsViewport(x,y)
-        break
-    }
-}
-
 UpdateSettingsFooter() {
     global WT
-    if WT.statusPage
-        WT.pageMessages[WT.statusPage] := WT.keyStatus.Text = "有未应用的修改" ? "" : WT.keyStatus.Text
+    if WT.statusPage {
+        previous := WT.keyStatus.Text
+        transient := previous = "有未应用的修改" || InStr(previous, "已保存") = 1
+        WT.pageMessages[WT.statusPage] := transient ? "" : previous
+    }
     WT.statusPage := WT.tabs.Value
     config := WT.tabs.Value = 2 || WT.tabs.Value = 3
     message := WT.pageMessages.Get(WT.statusPage, "")
@@ -492,7 +388,7 @@ ShowXboxShortcutHelp(*) {
     CancelRecording()
     answer := MsgBox(
         "Win+F11 可能被 Xbox 模式或其他程序占用。若设备启用了 Xbox 模式，可在 Windows 设置 → 游戏 → Xbox 模式关闭该功能。"
-        . "`n`n普通电脑关闭「启用 Xbox 模式」。游戏掌机可把主页应用选为「无」。"
+        . "`n`n普通电脑关闭「启用 Xbox 模式」。`n游戏掌机将主页应用设为「无」。"
         . "`n`n关闭 Xbox 模式后若 Win+F11 仍被占用，可勾选「Win+F11 兼容模式」并应用。兼容模式可能优先于其他使用该键的软件。"
         . "`n`n现在打开 Windows 的 Xbox 模式设置？", "WindowTool", "OKCancel Iconi Owner" WT.settings.Hwnd)
     if answer != "OK"
@@ -504,6 +400,8 @@ ShowXboxShortcutHelp(*) {
 
 ApplySettings(closeAfter := false) {
     global WT
+    CancelRecording()
+    ClearConfigMessages()
     WT.saveFailurePage := 2
     wantedStartup := WT.startupEnable.Value
     if !SaveSettings(WT.controls, WT.keyStatus, {process: WT.processOption.Value, time: WT.timeOption.Value},
@@ -546,13 +444,15 @@ ShowLicense(*) {
         license := ReadLicense()
         g := Gui("+Owner" WT.settings.Hwnd, "WindowTool")
         g.SetFont("s9", "Microsoft YaHei UI")
-        g.AddEdit("w520 r24 ReadOnly", license)
+        WT.licenseText := g.AddEdit("w520 r24 ReadOnly", license)
         g.AddButton("xm w80", "关闭").OnEvent("Click", (*) => g.Hide())
         g.OnEvent("Close", (*) => g.Hide())
         g.OnEvent("Escape", (*) => g.Hide())
         WT.licenseGui := g
     }
     WT.licenseGui.Show()
+    SendMessage(0xB1, 0, 0, WT.licenseText.Hwnd) ; EM_SETSEL
+    SendMessage(0xB7, 0, 0, WT.licenseText.Hwnd) ; EM_SCROLLCARET
 }
 
 ReadLicense() {
@@ -571,23 +471,36 @@ ReadLicense() {
 
 ResetSettingsPage(*) {
     global WT
+    CancelRecording()
+    ClearConfigMessages()
     if WT.tabs.Value = 3 {
         FillSettings(DefaultKeys())
         WT.winF11Option.Value := false
-        WT.keyStatus.Text := "本页已恢复默认，点击应用后生效。"
     } else if WT.tabs.Value = 2 {
-        WT.startupEnable.Value := false
+        if WT.startupEnable.Enabled
+            WT.startupEnable.Value := false
         WT.processOption.Value := true, WT.timeOption.Value := true
-        WT.keyStatus.Text := "本页已恢复默认（自启关闭、显示程序与时间），点击应用后生效。"
     } else
-        WT.keyStatus.Text := "当前页没有可重置的配置。"
+        return
     RefreshKeyStates()
+    WT.keyStatus.Text := !WT.configButtons[4].Enabled ? "已是默认值，无需应用。"
+        : WT.tabs.Value = 2 && WT.startupEnable.Enabled && WT.startupBaseline
+            ? "应用后将关闭登录启动。" : "已重置，请应用修改。"
 }
 
 RetryConfiguredKeys(*) {
     global WT
     CancelRecording()
-    StartKeys(WT.configuredKeys.Length ? WT.configuredKeys : LoadKeys())
+    ; 保留全部有效绑定，仅重试当前失败项，避免释放其他程序可以抢占的键位。
+    for index in WT.keyErrors.Clone() {
+        candidate := WT.keys.Clone()
+        candidate[index] := WT.configuredKeys[index]
+        try {
+            RegisterKeys(candidate)
+            WT.keyErrors.Delete(index)
+        } catch Error as e
+            WT.keyErrors[index] := e.Message
+    }
     RefreshKeyStates()
     RefreshDiagnostics()
     UpdateSummary()
@@ -640,7 +553,9 @@ RefreshDiagnostics() {
         text .= "`r`n`r`n最近一次错误（历史记录）：" WT.lastError
     if WT.warnings != ""
         text .= "`r`n`r`n" WT.warnings
-    WT.diagnostics.Value := text
+    ; Edit.Value 读取时会转换换行符，Text 保留原始 CRLF。
+    if !(WT.diagnostics.Text == text)
+        WT.diagnostics.Value := text
     if WT.tabs.Value != 4
         return
     conflicts := WT.keyErrors.Count
@@ -655,16 +570,41 @@ RefreshDiagnostics() {
     labels := [A_IsAdmin ? "管理员" : "普通用户",
         conflicts ? conflicts " 项不可用" (firstKey != "" ? " · " firstKey : "")
             : WT.bindings.Count ? WT.bindings.Count " 项已生效" : "未启用",
-        tray ? "可用" : "未检测到", WT.startupStatus.Text,
+        tray ? "可用" : "未检测到", WT.startupLabel,
         WT.recoveryBlocked ? "恢复记录异常，已禁止继续收起"
             : WT.windows.Count " 个已收起，" WT.pendingRestore.Count " 个正在恢复"]
     shades := [WTColors.ink, conflicts ? WTColors.conflict : WTColors.ink,
         tray ? WTColors.ink : WTColors.warning, WT.startupWarning ? WTColors.warning : WTColors.ink,
         WT.recoveryBlocked ? WTColors.conflict : WTColors.ink]
     for index, control in WT.diagnosticValues {
+        neutral := index = 1 || index = 5 || (index = 2 && !WT.bindings.Count) || (index = 4 && !WT.startupWarning && !WT.startupBaseline)
+        problem := shades[index] != WTColors.ink
+        WT.diagnosticIcons[index].Text := problem ? "⚠" : neutral ? "ⓘ" : "✓"
+        SetSettingsTextColor(WT.diagnosticIcons[index], problem ? shades[index] : neutral ? WTColors.accent : WTColors.ok)
         control.Text := labels[index]
         SetSettingsTextColor(control, shades[index])
     }
+}
+
+SafeDiagnostics() {
+    global WT
+    ; 白名单生成，禁止拼接本地诊断文本、异常、路径、窗口标题和自定义键位。
+    return "WindowTool " WT.version "`r`n权限 " (A_IsAdmin ? "管理员" : "普通用户")
+        . "`r`n快捷键生效 " WT.bindings.Count "，异常 " WT.keyErrors.Count
+        . "`r`nWin+F11 兼容模式 " (WT.winF11Hook ? "开" : "关")
+        . "`r`n托盘 " (TrayExists() ? "可用" : "未检测到")
+        . "`r`n登录启动 " (WT.startupWarning ? "需检查" : WT.startupBaseline ? "启用" : "关闭")
+        . "`r`n恢复记录 " (WT.recoveryBlocked ? "异常" : "正常")
+        . "，收起 " WT.windows.Count "，待恢复 " WT.pendingRestore.Count
+}
+
+CopySafeDiagnostics(*) {
+    global WT
+    try {
+        A_Clipboard := SafeDiagnostics()
+        WT.keyStatus.Text := "已复制脱敏信息，不含路径、窗口标题、键位和日志。"
+    } catch
+        WT.keyStatus.Text := "无法复制，请稍后重试。"
 }
 
 RepairTrayFromSettings(*) {
