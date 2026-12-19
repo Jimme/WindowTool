@@ -3,6 +3,15 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Off
 global WT := {}
+global WT_TEST := false
+; 本入口只验证任务逻辑，不能意外进入主界面回调。
+UptimeMs() => DllCall("GetTickCount64", "Int64")
+UnexpectedStartupUI() {
+    throw Error("自启专项测试不应访问设置界面。")
+}
+UpdateStartupStatusColor() => UnexpectedStartupUI()
+HasUnsavedSettings() => UnexpectedStartupUI()
+UpdateSummary() => UnexpectedStartupUI()
 #Include ../Startup.ahk
 output := A_ScriptDir "\startup-results.txt"
 childOutput := A_ScriptDir "\startup-child.txt"

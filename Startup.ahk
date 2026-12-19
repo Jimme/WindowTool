@@ -153,10 +153,17 @@ StartupHelpText() {
         . "`n`n" WT.startupDetails
 }
 
-RefreshStartup(resetChoice := false) {
+EnsureStartupStatus() {
+    global WT
+    if (WT.tabs.Value = 2 || WT.tabs.Value = 4)
+        && (WT.startupChecked < 0 || UptimeMs() - WT.startupChecked >= 5000)
+        RefreshStartup()
+}
+
+RefreshStartup(resetChoice := false, folderProvider := StartupFolder) {
     global WT
     try {
-        task := StartupTask(StartupFolder(), StartupName(StartupSID()))
+        task := StartupTask(folderProvider.Call(), StartupName(StartupSID()))
         if task {
             StartupOwned(task)
             definition := task.Definition
@@ -186,8 +193,10 @@ RefreshStartup(resetChoice := false) {
         WT.startupNote.Text := WT.startupRepair.Enabled ? "修复将立即启用自启，可能需要管理员授权。" : note
         WT.startupWarning := task && issues != ""
     } catch Error as e {
+        WT.startupChecked := -1
         WT.startupStatus.Text := "无法读取登录启动状态"
-        WT.startupNote.Text := "请到“状态与诊断”查看详细原因。"
+        WT.startupNote.Text := WT.startupEnable.Value != WT.startupBaseline
+            ? "自启修改尚未应用，请重新检测。" : "请到“状态与诊断”查看详细原因。"
         WT.startupDetails := "无法读取自启动状态：" e.Message
         WT.startupWarning := true
         WT.startupEnable.Enabled := false
@@ -198,11 +207,17 @@ RefreshStartup(resetChoice := false) {
     UpdateStartupStatusColor()
     WT.startupRepair.Visible := WT.tabs.Value = 2 && WT.startupRepair.Enabled
     WT.configButtons[4].Enabled := HasUnsavedSettings()
+    if WT.startupChecked >= 0 && InStr(WT.pageMessages.Get(2, ""), "自启未") = 1 {
+        WT.pageMessages[2] := ""
+        if WT.statusPage = 2
+            WT.keyStatus.Text := HasUnsavedSettings() ? "有未应用的修改" : ""
+    }
 }
 
 SyncStartupChoice(enabled, resetChoice := false) {
     global WT
-    hasPendingChoice := HasProp(WT, "startupBaseline") && WT.startupEnable.Value != WT.startupBaseline
+    hasPendingChoice := WT.startupEnable.Value != WT.startupBaseline
+    WT.startupChecked := UptimeMs()
     WT.startupBaseline := enabled
     if resetChoice || !hasPendingChoice
         WT.startupEnable.Value := enabled
@@ -233,9 +248,16 @@ ChangeStartup(enable) {
         WT.activeIssues["startup"] := WT.lastError
         MsgBox(WT.lastError, "WindowTool", "Icon!")
     }
-    RefreshStartup(ok)
+    ; 写入后必须再读确认。检测失败或实际值不符时保留用户选择。
+    RefreshStartup()
+    verified := ok && WT.startupChecked >= 0 && WT.startupBaseline = enable
+    if verified {
+        ; “立即修复”成功后也要同步选择，避免下次应用撤销修复。
+        WT.startupEnable.Value := enable
+        WT.configButtons[4].Enabled := HasUnsavedSettings()
+    }
     UpdateSummary()
-    return ok
+    return verified
 }
 
 StartupIsPreview() {

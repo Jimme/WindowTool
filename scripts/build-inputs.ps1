@@ -134,6 +134,16 @@ function Get-BuildInputs([string]$ProjectRoot) {
     return $inputs
 }
 
+function Assert-BackgroundTestSupport([string]$Path) {
+    # 本项目以 /compress 0 嵌入 AHK 源码。旧版会忽略第二个参数，不能通过试运行探测。
+    $image = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Path))
+    $dispatch = 'RunSelfTests\(\)\s*\{\s*global WT\s+if A_Args\.Length = 2 && A_Args\[2\] = "--background"\s+RunBackgroundTests\(\)'
+    if ($image -cnotmatch $dispatch -or !$image.Contains('RunBackgroundTests() {') -or
+        !$image.Contains('\tests\background-results.txt')) {
+        throw 'Background tests unsupported or unverified. No executable was started. Use source tests with -Background.'
+    }
+}
+
 function Assert-BuildInputs([string]$ProjectRoot, [string]$ReleaseDirectory) {
     $recordPath = Join-Path $ReleaseDirectory 'BUILD-INPUTS.json'
     if (!(Test-Path -LiteralPath $recordPath)) { throw 'Build record missing; rebuild before packaging.' }

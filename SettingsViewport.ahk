@@ -36,6 +36,9 @@ LayoutSettingsViewport() {
     height := WTSettingsLayout.pageHeights[page]
     WT.settings.GetClientPos(,, &w, &h)
     if w < 528 || h < height {
+        ; 键盘焦点移出可见区域时即使鼠标在窗口外也要跟随。
+        WT.hintRunning := true
+        SetTimer(SettingsHint, 60)
         ; 一根滚动条可能使另一方向的空间也不足。
         Loop 2 {
             DllCall("ShowScrollBar", "Ptr", hwnd, "Int", 0, "Int", w < 528)

@@ -14,7 +14,7 @@ ShowStartup(*) {
     OpenSettings(1)
 }
 
-OpenSettings(page := 1) {
+EnsureSettingsWindow() {
     global WT
     if !WT.settings {
         g := Gui(, "WindowTool")
@@ -57,8 +57,14 @@ OpenSettings(page := 1) {
         OnMessage(0x114, SettingsScroll)
         OnMessage(0x115, SettingsScroll)
         OnMessage(0x20A, SettingsWheel)
+        OnMessage(0x200, SettingsMouseMove)
         WT.pageMessages := Map(), WT.statusPage := 0
     }
+}
+
+OpenSettings(page := 1, checkStartup := true) {
+    global WT
+    EnsureSettingsWindow()
     ; 托盘和第二实例直接设置标签值，不会触发 Change 事件。
     if page != 2
         CancelRecording()
@@ -70,12 +76,13 @@ OpenSettings(page := 1) {
         WT.winF11Option.Value := WT.winF11Hook
         WT.processOption.Value := WT.showProcess
         WT.timeOption.Value := WT.showTime
-        RefreshStartup(true)
+        WT.startupEnable.Value := WT.startupBaseline
+        WT.resetWidths := false
         WT.pageMessages := Map(), WT.statusPage := 0
         WT.keyStatus.Text := ""
     }
     WT.tabs.Value := page + 1
-    UpdateSettingsFooter()
+    UpdateSettingsFooter(checkStartup)
     if WT.tabs.Value = 4
         RefreshDiagnostics()
     ShowSettingsLayout()
@@ -87,7 +94,7 @@ CreateGeneralPage(g) {
     WT.startupInfo := g.AddButton("x205 y61 w23 h21", "ⓘ")
     WT.startupInfo.OnEvent("Click", (*) => MsgBox(StartupHelpText(), "WindowTool", "Owner" WT.settings.Hwnd))
     SubclassSettingsControl(WT.startupInfo, 9)
-    WT.startupEnable := g.AddCheckbox("x29 y61 w176 h21", "登录时以管理员身份启动")
+    WT.startupEnable := g.AddCheckbox("x29 y61 w176 h21 Disabled", "登录时以管理员身份启动")
     WT.startupStatus := g.AddText("x239 y61 w169 h21 +0x200", "")
     g.AddButton("x417 y60 w83 h24", "重新检测").OnEvent("Click", (*) => RefreshStartup())
     WT.startupRepair := g.AddButton("x417 y86 w83 h23 Hidden", "立即修复")
@@ -288,8 +295,12 @@ ShowSettingsLayout(activate := true) {
     DllCall("RedrawWindow", "Ptr", WT.settings.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
 }
 
-UpdateSettingsFooter() {
+UpdateSettingsFooter(checkStartup := true) {
     global WT
+    if WT.statusPage = 1
+        SaveManagerWidths()
+    if checkStartup
+        EnsureStartupStatus()
     if WT.statusPage {
         previous := WT.keyStatus.Text
         transient := previous = "有未应用的修改" || InStr(previous, "已保存") = 1
@@ -311,6 +322,7 @@ UpdateSettingsFooter() {
     WT.closeButton.Opt(config ? "-Default" : "+Default")
     ToolTip()
     UpdateSettingsHover(0)
+    WT.hintRunning := true
     SetTimer(SettingsHint, 60)
     if WT.tabs.Value = 1
         RefreshManager()
@@ -402,26 +414,39 @@ ApplySettings(closeAfter := false) {
     global WT
     CancelRecording()
     ClearConfigMessages()
-    WT.saveFailurePage := 2
     wantedStartup := WT.startupEnable.Value
     if !SaveSettings(WT.controls, WT.keyStatus, {process: WT.processOption.Value, time: WT.timeOption.Value},
         !!WT.winF11Option.Value) {
-        RefreshKeyStates()
-        return false
+        return ShowSaveFailure(WT.failedKey ? 2 : WT.tabs.Value - 1, WT.keyStatus.Text, WT.failedKey)
     }
-    if WT.startupEnable.Enabled && wantedStartup != WT.startupBaseline {
-        if !ChangeStartup(wantedStartup) {
-            WT.saveFailurePage := 1
-            WT.keyStatus.Text := "快捷键与列表设置已保存；自启修改未完成，请查看常规页的实际状态。"
-            RefreshKeyStates()
-            return false
-        }
+    if wantedStartup != WT.startupBaseline {
+        if !WT.startupEnable.Enabled || WT.startupChecked < 0
+            return ShowSaveFailure(1, "自启未应用，请重新检测。快捷键与列表已保存。")
+        if !ChangeStartup(wantedStartup)
+            return ShowSaveFailure(1, "自启未确认，请重新检测。快捷键与列表已保存。")
     }
     RefreshKeyStates()
     RefreshDiagnostics()
     if closeAfter
         CloseSettings("Discard")
     return true
+}
+
+ShowSaveFailure(page, message, keyIndex := 0) {
+    global WT
+    if page != 1 && page != 2
+        page := 1
+    ; 先清掉来源页的中间提示，避免切页时把错误缓存到错误的页面。
+    if WT.tabs.Value != page + 1 && DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd) {
+        WT.keyStatus.Text := ""
+        OpenSettings(page, false)
+    }
+    WT.keyStatus.Text := message
+    WT.pageMessages[page + 1] := message
+    RefreshKeyStates()
+    if keyIndex && DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd)
+        WT.controls[keyIndex].display.Focus()
+    return false
 }
 
 HasUnsavedSettings() {
@@ -433,9 +458,9 @@ HasUnsavedSettings() {
         if !!c.enabled.Value != (saved != "") || (c.enabled.Value && c.key != saved)
             return true
     }
-    return WT.processOption.Value != WT.showProcess || WT.timeOption.Value != WT.showTime
+    return WT.resetWidths || WT.processOption.Value != WT.showProcess || WT.timeOption.Value != WT.showTime
         || !!WT.winF11Option.Value != WT.winF11Hook
-        || (WT.startupEnable.Enabled && HasProp(WT, "startupBaseline") && WT.startupEnable.Value != WT.startupBaseline)
+        || WT.startupEnable.Value != WT.startupBaseline
 }
 
 ShowLicense(*) {
@@ -477,6 +502,7 @@ ResetSettingsPage(*) {
         FillSettings(DefaultKeys())
         WT.winF11Option.Value := false
     } else if WT.tabs.Value = 2 {
+        WT.resetWidths := WT.manualWidths != ""
         if WT.startupEnable.Enabled
             WT.startupEnable.Value := false
         WT.processOption.Value := true, WT.timeOption.Value := true
@@ -539,7 +565,7 @@ RefreshDiagnostics() {
     text := "版本：" WT.version "`r`n运行权限：" (A_IsAdmin ? "管理员" : "普通用户")
         . "`r`n程序路径：" A_ScriptFullPath "`r`n配置文件：" WT.ini
         . "`r`n日志文件：" WT.log "`r`n恢复记录：" (WT.recoveryBlocked ? "异常，已禁止继续收起" : "正常")
-        . "`r`n已收起窗口：" WT.windows.Count "；等待恢复：" WT.pendingRestore.Count
+        . "`r`n已收起窗口：" WT.windows.Count "；等待恢复：" WT.pendingRestore.Count "；确认收起：" WT.pendingHide.Count
         . "`r`n`r`n自启（点击常规页重新检测可更新）：`r`n" (HasProp(WT, "startupDetails") ? WT.startupDetails : WT.startupStatus.Text)
     for i, errorText in WT.keyErrors
         text .= "`r`n`r`n" Actions()[i].label "：" errorText
@@ -572,7 +598,8 @@ RefreshDiagnostics() {
             : WT.bindings.Count ? WT.bindings.Count " 项已生效" : "未启用",
         tray ? "可用" : "未检测到", WT.startupLabel,
         WT.recoveryBlocked ? "恢复记录异常，已禁止继续收起"
-            : WT.windows.Count " 个已收起，" WT.pendingRestore.Count " 个正在恢复"]
+            : WT.windows.Count " 个已收起，" WT.pendingRestore.Count " 个正在恢复"
+                . (WT.pendingHide.Count ? "，" WT.pendingHide.Count " 个收起中" : "")]
     shades := [WTColors.ink, conflicts ? WTColors.conflict : WTColors.ink,
         tray ? WTColors.ink : WTColors.warning, WT.startupWarning ? WTColors.warning : WTColors.ink,
         WT.recoveryBlocked ? WTColors.conflict : WTColors.ink]

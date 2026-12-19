@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [switch]$Compiled,
+    [switch]$Background,
     [string]$AhkPath = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe",
     [string]$Executable
 )
@@ -13,12 +14,19 @@ if (!(Test-Path -LiteralPath $AhkPath -PathType Leaf)) { throw "AutoHotkey v2 no
 $entryPath = Join-Path $projectRoot 'WindowTool.ahk'
 . (Join-Path $PSScriptRoot 'build-inputs.ps1')
 $releaseVersion = Get-ProjectVersion $projectRoot
+if ($Compiled) {
+    if (!$Executable) { $Executable = Join-Path $projectRoot "release\$releaseVersion\WindowTool.exe" }
+    if ($Background) {
+        $Executable = (Get-Item -LiteralPath $Executable -ErrorAction Stop).FullName
+        Assert-BackgroundTestSupport $Executable
+    }
+}
 $checkDirectory = Join-Path $projectRoot "build-check\$releaseVersion"
 New-Item -ItemType Directory -Path (Join-Path $checkDirectory 'tests') -Force | Out-Null
 if ($Compiled) {
-    if (!$Executable) { $Executable = Join-Path $projectRoot "release\$releaseVersion\WindowTool.exe" }
     $programPath = Join-Path $checkDirectory 'WindowTool.exe'
     Copy-Item -LiteralPath $Executable -Destination $programPath -Force
+    if ($Background) { Assert-BackgroundTestSupport $programPath }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'tests\Fixture.ahk') -Destination (Join-Path $checkDirectory 'tests') -Force
     $arguments = @('--test')
     $resultPath = Join-Path $checkDirectory 'tests\results.txt'
@@ -26,6 +34,10 @@ if ($Compiled) {
     $programPath = $AhkPath
     $arguments = @('/ErrorStdOut', ('"{0}"' -f $entryPath), '--test')
     $resultPath = Join-Path $projectRoot 'tests\results.txt'
+}
+if ($Background) {
+    $arguments += '--background'
+    $resultPath = Join-Path (Split-Path $resultPath -Parent) 'background-results.txt'
 }
 $previousRuntime = $env:WINDOWTOOL_AHK
 try {

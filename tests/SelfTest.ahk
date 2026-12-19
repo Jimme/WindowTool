@@ -3,6 +3,8 @@
 ; 仅操作专用测试窗口、测试文件及测试命名空间。
 RunSelfTests() {
     global WT
+    if A_Args.Length = 2 && A_Args[2] = "--background"
+        RunBackgroundTests()
     WT.ini := A_ScriptDir "\tests\test.ini"
     WT.journal := A_ScriptDir "\tests\test.hidden"
     WT.log := A_ScriptDir "\tests\test.log"
@@ -26,6 +28,9 @@ RunSelfTests() {
         Assert(Throws(() => ParseKey("F1")) && Throws(() => ParseKey("^Ctrl")),
             "拒绝裸键及单独修饰键", results)
         RegisterKeys(WT.keys)
+        WT.nextKeyId := 0xBFFF
+        recycled := NextKeyId([{id:0x2000}])
+        Assert(recycled = 0x200B, "循环分配跳过已有及暂存编号", results)
         duplicate := WT.keys.Clone(), duplicate[2] := "+!^F1"
         Assert(Throws(() => RegisterKeys(duplicate)) && WT.bindings.Count = 10,
             "重复组合验证不影响原注册", results)
@@ -135,9 +140,9 @@ RunSelfTests() {
         PositionWindow(closingHwnd, "center")
         Assert(UptimeMs() - started < 250 && WinWaitClose("ahk_id " closingHwnd, , 1),
             "定位途中目标关闭不会卡住或报错", results)
-        Assert(HideWindow(hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd), "隐藏窗口并写恢复记录", results)
+        Assert(HideAndWait(hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd), "隐藏窗口并写恢复记录", results)
         Assert(!HideWindow(hwnd) && WT.windows.Count = 1, "重复隐藏不覆盖记录", results)
-        Assert(HideWindow(fixtures[2].hwnd), "收起第二个窗口", results)
+        Assert(HideAndWait(fixtures[2].hwnd), "收起第二个窗口", results)
         RestoreLatest()
         WaitForRestores()
         Assert(DllCall("IsWindowVisible", "Ptr", fixtures[2].hwnd)
@@ -148,10 +153,10 @@ RunSelfTests() {
         Assert(DllCall("IsWindowVisible", "Ptr", hwnd) && WT.windows.Count = 0,
             "从磁盘记录恢复", results)
         for position in [1, 2, 3] {
-            Assert(HideWindow(hwnd, false), "准备部分损坏记录 " position, results)
+            Assert(HideAndWait(hwnd), "准备部分损坏记录 " position, results)
             valid := FileRead(WT.journal)
             other := fixtures[2].hwnd
-            Assert(HideWindow(other, false), "准备错误令牌窗口 " position, results)
+            Assert(HideAndWait(other), "准备错误令牌窗口 " position, results)
             otherRecord := WT.windows[other]
             wrong := other "|" (otherRecord.token = 1 ? 2 : 1) "`n"
             bad := "18446744073709551617|1`r`n"
@@ -198,11 +203,16 @@ RunSelfTests() {
             && WT.windows.Count = 0, "写记录失败不会隐藏窗口", results)
         Assert(!DllCall("GetProp", "Ptr", hwnd, "Str", WT.prop, "Ptr"), "写入失败清除临时标记", results)
         WT.journal := originalJournal
-        HideWindow(hwnd)
+        HideAndWait(hwnd)
         WinMaximize("ahk_id " fixtures[2].hwnd)
-        HideWindow(fixtures[2].hwnd)
+        HideAndWait(fixtures[2].hwnd)
         WT.gui := 0
         ShowManager()
+        Assert(WT.startupChecked = -1, "窗口页不访问计划任务", results)
+        RefreshStartup(false, UnavailableTaskFolder)
+        WT.timeOption.Value := !WT.showTime
+        Assert(WT.startupWarning && !WT.startupEnable.Enabled && ConfirmLeaveSettings("Discard")
+            && !HasUnsavedSettings(), "首次读取任务失败仍可放弃其他修改", results)
         WinActivate("ahk_id " WT.gui.Hwnd)
         before := WinExist("A")
         RestoreAll(false)
@@ -210,16 +220,24 @@ RunSelfTests() {
         Assert(WinExist("A") = before, "批量恢复不抢焦点", results)
         Assert(WinGetMinMax("ahk_id " fixtures[2].hwnd) = 1, "恢复保持最大化状态", results)
         WinRestore("ahk_id " fixtures[2].hwnd)
-        HideWindow(hwnd)
         hungReady := A_ScriptDir "\tests\hung-" fixtures[1].pid ".ready"
-        if FileExist(hungReady)
-            FileDelete(hungReady)
-        DllCall("PostMessage", "Ptr", hwnd, "UInt", 0x8001, "Ptr", 0, "Ptr", 0)
-        Loop 100 {
-            if FileExist(hungReady)
-                break
-            Sleep(10)
-        }
+        StallTestWindow(hwnd, hungReady)
+        started := UptimeMs()
+        rejected := !HideWindow(hwnd, false)
+        elapsed := UptimeMs() - started
+        Assert(rejected && elapsed < 250 && !WT.windows.Count && !WT.pendingHide.Count
+            && !InStr(FileRead(WT.journal), hwnd "|") && DllCall("IsWindowVisible", "Ptr", hwnd),
+            "无响应收起有界返回且不留记录 " elapsed "ms", results)
+        Sleep(4550)
+        started := UptimeMs()
+        Assert(HideWindow(hwnd, false), "响应恢复后可再次收起", results)
+        elapsed := UptimeMs() - started
+        Assert(elapsed < 250, "正常收起提交耗时 " elapsed "ms", results)
+        RestoreAll()
+        WaitForRestores()
+        Assert(!WT.windows.Count && DllCall("IsWindowVisible", "Ptr", hwnd), "刚提交收起即恢复不会丢失窗口", results)
+        Assert(HideAndWait(hwnd), "准备恢复无响应测试", results)
+        StallTestWindow(hwnd, hungReady)
         Assert(FileExist(hungReady), "测试窗口进入真实无响应状态", results)
         stalledGeometry := PhysicalGeometry(hwnd)
         beforeDpi := DllCall("GetThreadDpiAwarenessContext", "Ptr")
@@ -236,7 +254,12 @@ RunSelfTests() {
         started := UptimeMs()
         Assert(RestoreWindow(hwnd, false) && UptimeMs() - started < 500,
             "无响应窗口恢复请求不阻塞主线程", results)
-        HideWindow(fixtures[2].hwnd)
+        WT.list.Modify(1, "Select Focus")
+        UpdateManagerButtons()
+        Assert(InStr(WT.summary.Text, "正在恢复") && !WT.restoreAllButton.Enabled
+            && !WT.restoreSelectedButton.Enabled, "仅有处理中项时同步进度和按钮", results)
+        HideAndWait(fixtures[2].hwnd)
+        Assert(WT.restoreAllButton.Enabled, "等待中仍可恢复其他窗口", results)
         RestoreWindow(fixtures[2].hwnd, false)
         deadline := UptimeMs() + 1000
         while WT.windows.Has(fixtures[2].hwnd) && UptimeMs() < deadline {
@@ -253,7 +276,7 @@ RunSelfTests() {
         resumedGeometry := PhysicalGeometry(hwnd)
         Assert(resumedGeometry.x = stalledGeometry.x && resumedGeometry.y = stalledGeometry.y,
             "目标恢复后不执行被跳过的旧定位", results)
-        HideWindow(hwnd)
+        HideAndWait(hwnd)
         WT.list.Modify(1, "Select Focus")
         selection := WT.list.GetText(WT.list.GetNext(), 2)
         RefreshManager()
@@ -266,6 +289,12 @@ RunSelfTests() {
             "正常退出恢复窗口", results)
         WT.keys := TestKeys()
         ShowStartup()
+        checkedAt := WT.startupChecked
+        EnsureStartupStatus()
+        Assert(checkedAt >= 0 && WT.startupChecked = checkedAt, "自启页复用短时缓存", results)
+        Sleep(30)
+        RefreshStartup()
+        Assert(WT.startupChecked > checkedAt, "手动检测绕过缓存", results)
         Assert(WT.startupStatus.Text != "" && !WT.startupEnable.Enabled && !WT.startupRepair.Enabled && !WT.startupRepair.Visible,
             "自启动状态界面及源码模式限制", results)
         WT.settings.Hide()
@@ -344,6 +373,12 @@ RunSelfTests() {
         Assert(!SaveSettings(controls, status) && WT.keys[1] = "^!+F1"
             && WT.bindings.Count = 10, "保存失败释放新注册并保留旧注册", results)
         WT.ini := originalIni
+        StartKeys(duplicate)
+        Assert(WT.keyErrors.Has(2) && SaveSettings(ControlsFor(duplicate), status, {process:1,time:1})
+            && WT.keyErrors.Has(2) && LoadKeys()[2] = duplicate[2], "保存无关设置保留历史重复项", results)
+        more := duplicate.Clone(), more[3] := duplicate[1]
+        Assert(!SaveSettings(ControlsFor(more), status) && WT.failedKey = 3, "历史冲突不放行新增重复组合", results)
+        Assert(SaveSettings(ControlsFor(TestKeys()), status), "修复历史重复后恢复绑定", results)
         IniWrite("invalid-key", WT.ini, "Hotkeys", "RepairTray")
         StartKeys()
         Assert(WT.bindings.Count = 9 && WT.keys[9] = "" && WT.keys[8] != "",
@@ -554,6 +589,9 @@ RunSelfTests() {
         WT.controls[7].enabled.Value := true
         RefreshKeyStates()
         Assert(WT.controls[7].state.Text = "待录制", "勾选空键位提示待录制", results)
+        OpenSettings(1)
+        Assert(!ApplySettings(true) && WT.tabs.Value = 3 && DllCall("GetFocus", "Ptr") = WT.controls[7].display.Hwnd,
+            "常规页确定失败自动聚焦缺少键位的操作", results)
         FillSettings(WT.configuredKeys)
         WT.processOption.Value := !WT.showProcess
         ShowManager()
@@ -567,6 +605,8 @@ RunSelfTests() {
         ShowManager()
         Assert(!CloseSettings("Save") && WT.tabs.Value = 3
             && InStr(WT.keyStatus.Text, "录制快捷键"), "跨页保存失败保留具体原因", results)
+        Assert(WinActive(settingsWindow) && DllCall("GetFocus", "Ptr") = WT.controls[7].display.Hwnd,
+            "跨页保存失败后聚焦出错键位框", results)
         FillSettings(WT.configuredKeys)
         WT.timeOption.Value := !WT.showTime
         Assert(ManagerExit("Exit", 0, "Cancel") = 1 && HasUnsavedSettings(),
@@ -678,13 +718,32 @@ RunSelfTests() {
         RefreshManager()
         Assert(WT.list.GetNext() = 25 && WT.list.GetText(25, 1) = "标题已更新",
             "逐行更新保持选中项", results)
+        WT.windows[selectedHandle].title := "demo"
+        RefreshManager()
+        WT.windows[selectedHandle].title := "DEMO"
+        RefreshManager()
+        Assert(WT.list.GetText(25, 1) == "DEMO", "区分仅大小写变化的标题", results)
         Assert(SendMessage(0x1027, 0, 0, WT.list.Hwnd) = top,
             "标题刷新保持滚动位置", results)
         Assert(Abs(SendMessage(0x101D, 0, 0, WT.list.Hwnd) - Round(173 * A_ScreenDPI / 96)) <= 1,
             "列表刷新保持手动列宽", results)
         WT.windows := actualWindows
         RefreshManager()
+        SaveManagerWidths()
+        savedWidths := IniRead(WT.ini, "Interface", "ColumnWidths", "")
+        Assert(savedWidths != "" && !ReadManagerWidths("bad", true, true)
+            && !ReadManagerWidths("173,0,76", true, true), "保存手调列宽并拒绝错误配置", results)
+        WT.listLayout := ""
+        ApplyListPreferences()
+        Assert(Abs(SendMessage(0x101D, 0, 0, WT.list.Hwnd) - SettingsScale(173)) <= 1, "重建列表读回逻辑列宽", results)
         Critical("Off")
+        OpenSettings(1)
+        ResetSettingsPage()
+        Assert(WT.resetWidths && ConfirmLeaveSettings("Discard") && !WT.resetWidths
+            && WT.manualWidths = savedWidths, "放弃本页重置保留手动列宽", results)
+        ResetSettingsPage()
+        Assert(ApplySettings() && WT.manualWidths = "" && IniRead(WT.ini, "Interface", "ColumnWidths", "") = "",
+            "应用本页默认恢复自动列宽", results)
         CloseSettings("Discard")
         ShowManager()
         WT.settings.GetClientPos(,, &clientWidth, &clientHeight)
@@ -849,6 +908,203 @@ RunSelfTests() {
     ExitApp(IsSet(failed) ? 1 : 0)
 }
 
+; 后台检查不显示界面、不注册热键。用模拟绑定测试保存，禁止触及正式配置。
+RunBackgroundTests() {
+    global WT
+    A_IconHidden := true
+    root := A_ScriptDir "\tests\background-" DllCall("GetCurrentProcessId")
+    WT.ini := root ".ini", WT.journal := root ".hidden", WT.log := root ".log"
+    WT.prop := "Kirara.WindowTool.Background." DllCall("GetCurrentProcessId")
+    output := A_ScriptDir "\tests\background-results.txt"
+    results := [], success := false
+    try {
+        DetectHiddenWindows(true)
+        WT.keys := ["","","","","","","","","",""]
+        WT.configuredKeys := WT.keys.Clone()
+        EnsureSettingsWindow()
+        FillSettings(WT.keys)
+        WT.tabs.Value := 1
+        WT.processOption.Value := WT.showProcess, WT.timeOption.Value := WT.showTime
+        EnsureStartupStatus()
+        Assert(WT.startupChecked = -1 && !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd),
+            "窗口页不查询任务，不显示测试界面", results)
+        RefreshStartup(false, UnavailableTaskFolder)
+        WT.timeOption.Value := !WT.showTime
+        Assert(WT.startupWarning && !WT.startupEnable.Enabled && ConfirmLeaveSettings("Discard")
+            && !HasUnsavedSettings(), "首次自启读取失败后安全放弃编辑", results)
+        WT.tabs.Value := 2
+        EnsureStartupStatus()
+        stamp := WT.startupChecked
+        Sleep(30)
+        EnsureStartupStatus()
+        Assert(stamp >= 0 && stamp = WT.startupChecked && !WT.startupEnable.Enabled, "只读状态复用缓存", results)
+        RefreshStartup()
+        Assert(WT.startupChecked > stamp, "主动检测绕过缓存", results)
+        ; 模拟可编辑时用户更改了自启，随后任务服务不可用。不调用真实任务写入。
+        for baseline in [false, true] {
+            SyncStartupChoice(baseline, true)
+            WT.startupEnable.Enabled := true
+            WT.startupEnable.Value := !baseline
+            RefreshStartup(false, UnavailableTaskFolder)
+            Assert(HasUnsavedSettings() && WT.configButtons[4].Enabled && !WT.startupEnable.Enabled,
+                "检测失败保留自启待办 " baseline, results)
+            WT.timeOption.Value := !WT.showTime
+            expected := WT.timeOption.Value
+            Assert(!ApplySettings(true) && WT.showTime = expected && HasUnsavedSettings()
+                && InStr(WT.keyStatus.Text, "自启") && WT.startupEnable.Value != baseline,
+                "部分保存明确提示且不能静默关闭 " baseline, results)
+            Assert(!ConfirmLeaveSettings("Save") && HasUnsavedSettings(), "退出保存不能忽略自启 " baseline, results)
+            Assert(InStr(WT.pageMessages.Get(2, ""), "自启未") && !WT.pageMessages.Get(3, ""),
+                "自启失败只记录在常规页 " baseline, results)
+            RefreshStartup()
+            Assert(WT.pageMessages.Get(2, "") = "", "成功重新检测后清除过期失败提示 " baseline, results)
+            SyncStartupChoice(baseline, true)
+            WT.startupEnable.Value := !baseline
+            SyncStartupChoice(baseline)
+            Assert(HasUnsavedSettings() && WT.startupEnable.Value != baseline, "恢复读取保留原选择 " baseline, results)
+            SyncStartupChoice(!baseline)
+            Assert(!HasUnsavedSettings(), "实际任务与选择一致时清除待办 " baseline, results)
+            WT.startupEnable.Value := baseline
+            RefreshStartup(false, UnavailableTaskFolder)
+            Assert(ConfirmLeaveSettings("Discard") && !HasUnsavedSettings()
+                && WT.startupEnable.Value = WT.startupBaseline, "不可读时可明确放弃自启修改 " baseline, results)
+        }
+        RefreshStartup(true)
+        WT.nextKeyId := 0xBFFF
+        WT.bindings["7:112"] := {id:0x2000, hook:"", action:1}
+        Assert(NextKeyId([{id:0x2001}]) = 0x2002, "编号回绕跳过使用中和预留项", results)
+        Assert(RegisteredAction(0x2000, 112 << 16 | 7) = 1 && !RegisteredAction(0x2000, 113 << 16 | 7)
+            && !RegisteredAction(0x2001, 112 << 16 | 7), "热键消息同时校验编号和组合", results)
+        WT.keys[1] := "^!+F1"
+        WT.configuredKeys[1] := WT.keys[1], WT.configuredKeys[2] := "+!^F1"
+        WT.keyErrors[2] := "测试重复"
+        FillSettings(WT.configuredKeys)
+        invalid := ControlsFor(WT.configuredKeys)
+        invalid[6].enabled.Value := true
+        Assert(!SaveSettings(invalid, WT.keyStatus) && WT.failedKey = 6, "未录制的启用项定位到对应行", results)
+        WT.timeOption.Value := false
+        Assert(ApplySettings() && WT.keyErrors.Has(2) && LoadKeys()[2] = "+!^F1" && !WT.showTime,
+            "既有重复键不阻止更改列表设置", results)
+        before := FileRead(WT.ini)
+        keys := WT.configuredKeys.Clone(), keys[3] := keys[1]
+        Assert(!SaveSettings(ControlsFor(keys), WT.keyStatus) && WT.failedKey = 3 && FileRead(WT.ini) == before,
+            "新重复项定位且不覆盖配置", results)
+        WT.windows[42] := {title:"demo"}
+        RefreshManager()
+        WT.windows[42].title := "DEMO"
+        RefreshManager()
+        Assert(WT.list.GetText(1,1) == "DEMO", "更新仅大小写不同的标题", results)
+        WT.pendingRestore[42] := {started:UptimeMs(),activate:false}
+        UpdateQueueStatus()
+        Assert(!WT.restoreAllButton.Enabled && InStr(WT.summary.Text, "正在恢复"), "恢复队列同步按钮和提示", results)
+        PollRestores()
+        Assert(!WT.windows.Count && !WT.pendingRestore.Count, "恢复时失效句柄安全清理", results)
+        WT.list.ModifyCol(1, 173)
+        SaveManagerWidths()
+        saved := WT.manualWidths
+        Assert(saved != "" && !ReadManagerWidths("0,0,0", true, false)
+            && !ReadManagerWidths("173,137,76", true, false), "列宽校验与保存", results)
+        WT.listLayout := ""
+        ApplyListPreferences()
+        Assert(Abs(SendMessage(0x101D, 0, 0, WT.list.Hwnd) - SettingsScale(173)) <= 1,
+            "按当前缩放还原列宽", results)
+        ResetSettingsPage()
+        Assert(WT.resetWidths && ConfirmLeaveSettings("Discard") && !WT.resetWidths
+            && WT.manualWidths = saved, "取消不重置列宽", results)
+        ResetSettingsPage()
+        Assert(ApplySettings() && WT.manualWidths = "" && IniRead(WT.ini, "Interface", "ColumnWidths", "") = "",
+            "恢复默认清除列宽", results)
+        testWindow := Gui()
+        ; 使用不可见父窗口中的控件模拟超时后才完成的隐藏，不激活桌面窗口。
+        late := testWindow.AddText("Hidden", "延迟").Hwnd
+        DllCall("SetProp", "Ptr", late, "Str", WT.prop, "Ptr", 24)
+        WT.windows[late] := {title:"延迟", token:24}
+        WT.pendingHide[late] := {started:UptimeMs()-3100,cancel:false,activate:false}
+        SaveJournal()
+        PollRestores()
+        Assert(!WT.pendingHide.Has(late) && WT.pendingRestore.Has(late)
+            && InStr(FileRead(WT.journal), late "|"), "超时后才收起时请求补偿恢复并保留记录", results)
+        WT.pendingRestore[late].started := UptimeMs()-3100
+        PollRestores()
+        Assert(CanRestore(late) && WT.restoreAllButton.Enabled && WT.activeIssues.Has("restore:" late)
+            && InStr(FileRead(WT.journal), late "|"), "恢复超时保留磁盘记录并允许重试", results)
+        FinishRestore(late)
+        hwnd := testWindow.Hwnd
+        DllCall("SetProp", "Ptr", hwnd, "Str", WT.prop, "Ptr", 25)
+        WT.windows[hwnd] := {title:"临时", token:25, order:2}
+        WT.pendingHide[hwnd] := {started:UptimeMs(),cancel:false,activate:false}
+        SaveJournal()
+        MaintainWindows()
+        Assert(WT.windows.Has(hwnd) && !HasRestorableWindows(), "维护不丢弃正在收起的记录", results)
+        older := testWindow.AddText("Hidden", "较早").Hwnd
+        DllCall("SetProp", "Ptr", older, "Str", WT.prop, "Ptr", 27)
+        WT.windows[older] := {title:"较早", token:27, order:1}
+        Assert(CanRequestLatest(hwnd) && !CanRestore(hwnd), "收起中允许提前请求恢复最近", results)
+        RestoreLatest()
+        Assert(WT.pendingHide[hwnd].cancel && WT.pendingHide[hwnd].activate
+            && !WT.pendingRestore.Count && CanRestore(older), "优先撤销最新收起，不误恢复较早项", results)
+        FinishRestore(older)
+        RestoreLatest()
+        Assert(!CanRequestLatest(hwnd) && !WT.pendingRestore.Count
+            && InStr(FileRead(WT.journal), hwnd "|"), "重复请求不重复排队且保留恢复记录", results)
+        testWindow.Destroy()
+        PollRestores()
+        Assert(!WT.windows.Count && !WT.pendingHide.Count && FileRead(WT.journal) = "",
+            "收起途中关闭后清理令牌与记录", results)
+        parent := Gui()
+        pending := parent.AddText("Hidden", "确认隐藏").Hwnd
+        DllCall("SetProp", "Ptr", pending, "Str", WT.prop, "Ptr", 28)
+        WT.windows[pending] := {title:"确认隐藏", token:28, order:3}
+        WT.pendingHide[pending] := {started:UptimeMs(),cancel:false,activate:false}
+        SaveJournal()
+        RestoreLatest()
+        PollRestores()
+        Assert(!WT.pendingHide.Has(pending) && WT.pendingRestore[pending].activate
+            && InStr(FileRead(WT.journal), pending "|"), "确认隐藏后转入带激活意图的恢复队列", results)
+        parent.Destroy()
+        PollRestores()
+        SettingsHint()
+        Assert(!WT.hintRunning && !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd),
+            "隐藏设置窗口不持续轮询悬停状态", results)
+        success := true
+        message := "PASS " results.Length " checks"
+    } catch Error as e
+        message := "FAIL " e.Message " " e.Extra "`n" e.Stack
+    FileOpen(output, "w", "UTF-8").Write(message "`n" JoinResults(results))
+    for file in [WT.ini,WT.journal,WT.log]
+        if FileExist(file)
+            FileDelete(file)
+    ExitApp(success ? 0 : 1)
+}
+
+UnavailableTaskFolder() {
+    throw Error("模拟无法读取计划任务")
+}
+
+StallTestWindow(hwnd, ready) {
+    if FileExist(ready)
+        FileDelete(ready)
+    PostMessage(0x8001, 0, 0,, "ahk_id " hwnd)
+    Loop 100 {
+        if FileExist(ready)
+            return
+        Sleep(10)
+    }
+    throw Error("测试窗口未进入无响应状态")
+}
+
+HideAndWait(hwnd) {
+    global WT
+    if !HideWindow(hwnd, false)
+        return false
+    deadline := UptimeMs() + 1500
+    while WT.pendingHide.Has(hwnd) && UptimeMs() < deadline {
+        Sleep(10)
+        PollRestores()
+    }
+    return WT.windows.Has(hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd)
+}
+
 PhysicalGeometry(hwnd) {
     previous := DllCall("SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
     try {
@@ -885,7 +1141,7 @@ ManagerColumnsFit() {
 WaitForRestores() {
     global WT
     deadline := UptimeMs() + 4000
-    while WT.pendingRestore.Count && UptimeMs() < deadline {
+    while (WT.pendingRestore.Count || WT.pendingHide.Count) && UptimeMs() < deadline {
         Sleep(20)
         PollRestores()
     }
@@ -946,7 +1202,7 @@ RunCrashHost(hwnd) {
     WT.log := A_ScriptDir "\tests\crash.log"
     WT.prop := "Kirara.WindowTool.Hidden.Test.v1"
     DetectHiddenWindows(true)
-    if !HideWindow(hwnd, false)
+    if !HideAndWait(hwnd)
         ExitApp(1)
     FileOpen(A_ScriptDir "\tests\crash.ready", "w", "UTF-8").Write("ready")
     SetTimer((*) => ExitApp(), -60000)

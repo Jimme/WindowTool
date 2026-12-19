@@ -68,8 +68,23 @@ KeyLabel(key) {
     return key
 }
 
+NextKeyId(added) {
+    global WT
+    used := Map()
+    for , binding in WT.bindings
+        used[binding.id] := true
+    for binding in added
+        used[binding.id] := true
+    Loop 0xA000 {
+        WT.nextKeyId := WT.nextKeyId >= 0xBFFF ? 0x2000 : WT.nextKeyId + 1
+        if !used.Has(WT.nextKeyId)
+            return WT.nextKeyId
+    }
+    throw Error("没有可用的快捷键注册编号。")
+}
+
 ; 在原注册仍然生效时取得新注册。失败只释放新取得的组合，不动旧组合。
-StageKeys(keys, winF11Hook := unset, allowWinF11Conflict := false) {
+StageKeys(keys, winF11Hook := unset, allowWinF11Conflict := false, &failedIndex := unset) {
     global WT
     if !IsSet(winF11Hook)
         winF11Hook := WT.winF11Hook
@@ -80,6 +95,7 @@ StageKeys(keys, winF11Hook := unset, allowWinF11Conflict := false) {
         for index, key in keys {
             if key = ""
                 continue
+            failedIndex := index
             p := ParseKey(key), signature := p.signature
             if staged.actions.Has(signature)
                 throw ValueError(Actions()[index].label " 与其他功能使用了同一个快捷键。")
@@ -89,9 +105,7 @@ StageKeys(keys, winF11Hook := unset, allowWinF11Conflict := false) {
                 staged.bindings[signature] := WT.bindings[signature]
                 continue
             }
-            binding := {id: ++WT.nextKeyId, hook: "", action: index}
-            if binding.id > 0xBFFF
-                throw Error("快捷键注册编号已用尽，请退出后重新启动。")
+            binding := {id: useHook ? 0 : NextKeyId(staged.added), hook: "", action: index}
             ; F12 被 Windows 留给调试器；CapsLock 用钩子抑制大小写切换。
             ; 其余键用 RegisterHotKey 取得系统级冲突反馈。
             if useHook {
@@ -112,6 +126,7 @@ StageKeys(keys, winF11Hook := unset, allowWinF11Conflict := false) {
             staged.added.Push(binding)
             staged.bindings[signature] := binding
         }
+        failedIndex := 0
         return staged
     } catch Error as e {
         DiscardKeys(staged)
@@ -180,16 +195,18 @@ StartKeys(requested := unset) {
     UpdateSummary()
 }
 
-HandleHotkey(id, *) {
+RegisteredAction(id, data) {
     global WT
-    if WT.recorder
-        return
-    for , binding in WT.bindings {
-        if binding.hook = "" && binding.id = id {
-            ExecuteAction(binding.action)
-            return
-        }
-    }
+    ; 回绕后丢弃旧编号对应其他组合的排队消息。低字只取四种修饰键。
+    signature := (data & 0xF) ":" ((data >> 16) & 0xFFFF)
+    binding := WT.bindings.Get(signature, 0)
+    return binding && binding.hook = "" && binding.id = id ? binding.action : 0
+}
+
+HandleHotkey(id, data, *) {
+    global WT
+    if !WT.recorder && (index := RegisteredAction(id, data))
+        ExecuteAction(index)
 }
 
 HookPressed(signature, vk, *) {
@@ -220,8 +237,10 @@ SaveSettings(controls, status, preferences := unset, winF11Hook := unset) {
         winF11Hook := WT.winF11Hook
     CancelRecording()
     keys := []
-    for c in controls {
+    WT.failedKey := 0
+    for index, c in controls {
         if c.enabled.Value && c.key = "" {
+            WT.failedKey := index
             status.Text := "启用的功能需要先录制快捷键。"
             return false
         }
@@ -229,7 +248,7 @@ SaveSettings(controls, status, preferences := unset, winF11Hook := unset) {
     }
     previousCritical := A_IsCritical
     Critical("On")
-    staged := 0
+    staged := 0, failedIndex := 0
     try {
         effective := keys.Clone(), errors := Map(), seen := Map()
         for index, key in keys {
@@ -239,21 +258,30 @@ SaveSettings(controls, status, preferences := unset, winF11Hook := unset) {
                 effective[index] := ""
                 errors[index] := WT.keyErrors[index]
             }
-            try {
-                signature := ParseKey(key).signature
-                if seen.Has(signature)
-                    throw Error("快捷键重复，请检查 " Actions()[index].label)
-                seen[signature] := index
-                if winF11Hook && !WT.winF11Hook && errors.Has(index) && signature = "8:122" {
-                    effective[index] := key
-                    errors.Delete(index)
-                }
-            } catch Error as e {
-                if !errors.Has(index) || InStr(e.Message, "快捷键重复")
+            failedIndex := index
+            try signature := ParseKey(key).signature
+            catch Error as e {
+                if !errors.Has(index)
                     throw e
+                continue
+            }
+            if seen.Has(signature) {
+                prior := seen[signature]
+                ; 两行均未编辑，且其中一行启动时已隔离，才保留历史冲突。
+                if (errors.Has(index) || errors.Has(prior))
+                    && key = WT.configuredKeys[index] && keys[prior] = WT.configuredKeys[prior]
+                    continue
+                if prior <= WT.configuredKeys.Length && keys[prior] != WT.configuredKeys[prior]
+                    failedIndex := prior
+                throw Error("快捷键重复，请检查 " Actions()[failedIndex].label)
+            }
+            seen[signature] := index
+            if winF11Hook && !WT.winF11Hook && errors.Has(index) && signature = "8:122" {
+                effective[index] := key
+                errors.Delete(index)
             }
         }
-        staged := StageKeys(effective, winF11Hook, WT.winF11Hook && !winF11Hook)
+        staged := StageKeys(effective, winF11Hook, WT.winF11Hook && !winF11Hook, &failedIndex)
         for index, message in staged.conflicts {
             effective[index] := ""
             errors[index] := message
@@ -270,13 +298,21 @@ SaveSettings(controls, status, preferences := unset, winF11Hook := unset) {
         if IsSet(preferences) {
             IniWrite(preferences.process, temp, "Interface", "ShowProcess")
             IniWrite(preferences.time, temp, "Interface", "ShowTime")
+            resetLayout := WT.resetWidths || WT.showProcess != preferences.process || WT.showTime != preferences.time
+            if resetLayout
+                IniWrite("", temp, "Interface", "ColumnWidths")
         }
         FileMove(temp, WT.ini, true)
         CommitKeys(effective, staged)
+        staged := 0
         WT.winF11Hook := winF11Hook
         WT.configuredKeys := keys.Clone(), WT.keyErrors := errors
         if IsSet(preferences) {
             WT.showProcess := preferences.process, WT.showTime := preferences.time
+            if resetLayout {
+                WT.resetWidths := false
+                WT.listLayout := "reset"
+            }
             ApplyListPreferences()
         }
         WT.warnings := WT.recoveryBlocked ? "恢复记录读取失败，暂不允许收起新窗口；请保留原记录并检查日志。" : ""
@@ -284,6 +320,7 @@ SaveSettings(controls, status, preferences := unset, winF11Hook := unset) {
         UpdateSummary()
         return true
     } catch Error as e {
+        WT.failedKey := failedIndex
         if IsObject(staged)
             DiscardKeys(staged)
         status.Text := e.Message
@@ -308,7 +345,9 @@ CloseSettings(decision := "") {
     CancelRecording()
     if !ConfirmLeaveSettings(decision, "关闭")
         return false
+    SaveManagerWidths()
     SetTimer(SettingsHint, 0)
+    WT.hintRunning := false
     UpdateSettingsHover(0)
     WT.settings.Hide()
     return true
@@ -322,19 +361,15 @@ ConfirmLeaveSettings(decision := "", action := "退出") {
         if decision = "Cancel"
             return false
         if decision = "Yes" || decision = "Save" {
-            if !ApplySettings() {
-                message := WT.keyStatus.Text
-                OpenSettings(WT.saveFailurePage)
-                WT.keyStatus.Text := message
-                WT.pageMessages[WT.tabs.Value] := message
+            if !ApplySettings()
                 return false
-            }
         } else {
             ClearConfigMessages()
             FillSettings(WT.configuredKeys.Length ? WT.configuredKeys : WT.keys)
             WT.processOption.Value := WT.showProcess
             WT.timeOption.Value := WT.showTime
             WT.startupEnable.Value := WT.startupBaseline
+            WT.resetWidths := false
             WT.winF11Option.Value := WT.winF11Hook
         }
     }

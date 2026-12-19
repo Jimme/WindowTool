@@ -37,4 +37,11 @@ $v.History.Remove(1)
 Test-GuardRejection { Assert-NewBuild $root $v } 'Previously delivered'
 $v.Product='1.0.0-alpha.1'
 Test-GuardRejection { Assert-NewBuild $root $v } 'Output already exists'
-Write-Output 'PASS 12 build guard checks'
+Test-GuardRejection { Assert-BackgroundTestSupport $exe } 'Background tests unsupported'
+$source = Join-Path (Split-Path $PSScriptRoot -Parent) 'tests/SelfTest.ahk'
+Assert-BackgroundTestSupport $source
+$withoutDispatch = [IO.File]::ReadAllText($source).Replace('A_Args[2] = "--background"', 'false')
+$missingEntry = Join-Path $root 'no-dispatch.txt'
+[IO.File]::WriteAllText($missingEntry, $withoutDispatch)
+Test-GuardRejection { Assert-BackgroundTestSupport $missingEntry } 'Background tests unsupported'
+Write-Output 'PASS 15 build guard checks'

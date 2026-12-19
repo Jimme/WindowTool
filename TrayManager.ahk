@@ -1,8 +1,10 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
 ; Copyright (C) 2026 JimmeYoumu
 ; 托盘与窗口管理。保留原有窗口定位逻辑。
-global WT := {version: "0.3.0", windows: Map(), keys: [], configuredKeys: [], keyErrors: Map(), bindings: Map(), nextKeyId: 8192,
-    winF11Hook: false,
+global WT := {version: "0.3.1", windows: Map(), keys: [], configuredKeys: [], keyErrors: Map(), bindings: Map(), nextKeyId: 8192,
+    winF11Hook: false, pendingHide: Map(), startupChecked: -1, startupBaseline: false,
+    startupWarning: true, startupLabel: "未检测", startupDetails: "尚未检测登录启动。",
+    resetWidths: false, manualWidths: "", failedKey: 0, hintRunning: false,
     gui: 0, list: 0, settings: 0, recorder: 0, warnings: "", summary: 0, snapshot: "",
     recoveryBlocked: false, lastError: "", activeIssues: Map(), hooksPaused: false, pendingRestore: Map(),
     showProcess: true, showTime: true, icons: Map(), imageList: 0, trayReady: false,
@@ -208,6 +210,11 @@ RecoverWindows() {
         throw Error("恢复记录部分损坏，已尝试恢复有效窗口。请保留原文件并检查。")
 }
 
+WindowResponsive(hwnd, timeout := 50) {
+    return DllCall("SendMessageTimeoutW", "Ptr", hwnd, "UInt", 0, "Ptr", 0, "Ptr", 0,
+        "UInt", 0x23, "UInt", timeout, "Ptr", 0)
+}
+
 HideWindow(hwnd, notify := true) {
     global WT
     previousCritical := A_IsCritical
@@ -226,6 +233,11 @@ HideWindow(hwnd, notify := true) {
         if !DllCall("IsWindowVisible", "Ptr", hwnd)
             || DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") != hwnd
             return false
+        if !WindowResponsive(hwnd) {
+            if notify
+                TrayTip("窗口未响应，未收起。请稍后重试。", "WindowTool")
+            return false
+        }
         ; 新窗口属性会随窗口销毁自动消失，避免句柄重用后误恢复其他窗口。
         record := {title: WinGetTitle(target), token: Random(1, 0x7FFFFFFF), order: ++WT.serial,
             time: FormatTime(, "HH:mm:ss"), process: "", path: ""}
@@ -240,9 +252,15 @@ HideWindow(hwnd, notify := true) {
             DllCall("RemoveProp", "Ptr", hwnd, "Str", WT.prop, "Ptr")
             throw e
         }
-        WinHide(target)
-        if DllCall("IsWindowVisible", "Ptr", hwnd)
-            throw Error("目标窗口拒绝隐藏。")
+        if !WindowMatches(hwnd, record) || !DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", 0) {
+            FinishRestore(hwnd)
+            FlushRestores()
+            throw Error("无法提交收起请求。")
+        }
+        if DllCall("IsWindowVisible", "Ptr", hwnd) {
+            WT.pendingHide[hwnd] := {started: UptimeMs(), cancel: false, activate: false}
+            SetTimer(PollRestores, 50)
+        }
         if WT.activeIssues.Has("hide")
             WT.activeIssues.Delete("hide")
         RefreshManager()
@@ -269,6 +287,15 @@ RestoreWindow(hwnd, activate := true, batch := false) {
     ; 失效句柄也交由同一轮轮询清理，不向身份不匹配的窗口发送显示请求。
     if WT.pendingRestore.Has(hwnd)
         return true
+    ; 不能把尚未处理隐藏请求的可见窗口误判为恢复成功。
+    if WT.pendingHide.Has(hwnd) {
+        request := WT.pendingHide[hwnd]
+        request.cancel := true
+        request.activate := request.activate || activate
+        if !batch
+            UpdateQueueStatus()
+        return true
+    }
     ; 不等待其他进程处理显示消息，目标无响应时主界面仍可操作。
     mode := activate ? (DllCall("IsIconic", "Ptr", hwnd) ? 9 : 5) : 8
     if matches && !DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", mode) {
@@ -285,6 +312,8 @@ RestoreWindow(hwnd, activate := true, batch := false) {
 
 FinishRestore(hwnd) {
     global WT
+    if WT.pendingHide.Has(hwnd)
+        WT.pendingHide.Delete(hwnd)
     if WT.activeIssues.Has("restore:" hwnd)
         WT.activeIssues.Delete("restore:" hwnd)
     if WT.windows.Has(hwnd) {
@@ -298,10 +327,21 @@ FinishRestore(hwnd) {
 
 BeginRestorePolling() {
     global WT
-    if WT.pendingRestore.Count {
+    if WT.pendingRestore.Count || WT.pendingHide.Count {
         SetTimer(PollRestores, 50)
         PollRestores()
+        if WT.pendingRestore.Count || WT.pendingHide.Count
+            UpdateQueueStatus()
     }
+}
+
+UpdateQueueStatus() {
+    global WT
+    UpdateSummary()
+    UpdateManagerButtons()
+    UpdateTrayActions()
+    if WT.settings && WT.tabs.Value = 4 && DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd)
+        RefreshDiagnostics()
 }
 
 FlushRestores() {
@@ -324,9 +364,42 @@ PollRestores() {
 CollectRestores() {
     global WT
     done := [], timeout := []
+    changed := false
+    for hwnd, request in WT.pendingHide.Clone() {
+        if !WT.windows.Has(hwnd) || !WindowMatches(hwnd, WT.windows[hwnd]) {
+            done.Push(hwnd)
+            continue
+        }
+        if !DllCall("IsWindowVisible", "Ptr", hwnd) {
+            WT.pendingHide.Delete(hwnd)
+            changed := true
+            if request.cancel || UptimeMs() - request.started >= 3000
+                RestoreWindow(hwnd, request.activate, true)
+        } else if UptimeMs() - request.started >= 3000 {
+            ; 隐藏请求无法撤销。只在目标重新响应后补发显示请求，先保留令牌与磁盘记录。
+            if !HasProp(request, "nextProbe") {
+                request.cancel := true
+                request.nextProbe := 0
+                WT.lastError := "收起超时，正在确认窗口状态。"
+                WTLog(WT.lastError)
+                changed := true
+            }
+            if UptimeMs() >= request.nextProbe {
+                request.nextProbe := UptimeMs() + 500
+                if WindowResponsive(hwnd, 5) && WindowMatches(hwnd, WT.windows[hwnd])
+                    && DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", 8) {
+                    WT.pendingHide.Delete(hwnd)
+                    WT.pendingRestore[hwnd] := {started: UptimeMs(), activate: request.activate, checkAgain: true}
+                    changed := true
+                }
+            }
+        }
+    }
     for hwnd, request in WT.pendingRestore {
         if !WT.windows.Has(hwnd) || !WindowMatches(hwnd, WT.windows[hwnd])
             done.Push(hwnd)
+        else if HasProp(request, "checkAgain") && UptimeMs() - request.started < 100
+            continue
         else if DllCall("IsWindowVisible", "Ptr", hwnd) {
             if request.activate
                 DllCall("SetForegroundWindow", "Ptr", hwnd)
@@ -342,14 +415,18 @@ CollectRestores() {
         WT.activeIssues["restore:" hwnd] := WT.lastError
         WTLog(WT.lastError)
     }
-    if timeout.Length
-        WT.snapshot := ""
     if done.Length
         FlushRestores()
-    else if timeout.Length
-        RefreshManager()
-    if !WT.pendingRestore.Count
+    else if timeout.Length || changed
+        UpdateQueueStatus()
+    if !WT.pendingRestore.Count && !WT.pendingHide.Count
         SetTimer(PollRestores, 0)
+}
+
+; “恢复最近”允许提前撤销正在收起的窗口，但不能重复排队。
+CanRequestLatest(hwnd) {
+    global WT
+    return !WT.pendingRestore.Has(hwnd) && (!WT.pendingHide.Has(hwnd) || !WT.pendingHide[hwnd].cancel)
 }
 
 RestoreLatest() {
@@ -358,7 +435,7 @@ RestoreLatest() {
     for hwnd, record in WT.windows {
         if !WindowMatches(hwnd, record)
             stale.Push(hwnd)
-        else if !WT.pendingRestore.Has(hwnd) && record.order > order
+        else if CanRequestLatest(hwnd) && record.order > order
             latest := hwnd, order := record.order
     }
     for hwnd in stale
@@ -421,7 +498,7 @@ RefreshManager() {
     snapshot := ""
     for hwnd, record in WT.windows
         snapshot .= hwnd "|" record.title "`n"
-    if snapshot = WT.snapshot
+    if snapshot == WT.snapshot
         return
     WT.snapshot := snapshot
     top := SendMessage(0x1027, 0, 0, WT.list.Hwnd) + 1
@@ -445,7 +522,7 @@ RefreshManager() {
         time := HasProp(record, "time") ? record.time : "上次运行"
         if rows.Has(hwnd) {
             row := rows[hwnd]
-            if WT.list.GetText(row, 1) != title || WT.list.GetText(row, 3) != process || WT.list.GetText(row, 4) != time
+            if !(WT.list.GetText(row, 1) == title) || WT.list.GetText(row, 3) != process || WT.list.GetText(row, 4) != time
                 WT.list.Modify(row, "", title, hwnd, process, time)
             continue
         }
@@ -470,29 +547,64 @@ RefreshManager() {
     UpdateManagerButtons()
 }
 
+CanRestore(hwnd) {
+    global WT
+    return WT.windows.Has(hwnd) && !WT.pendingRestore.Has(hwnd) && !WT.pendingHide.Has(hwnd)
+}
+
+HasRestorableWindows() {
+    global WT
+    return WT.windows.Count > WT.pendingRestore.Count + WT.pendingHide.Count
+}
+
 UpdateManagerButtons() {
     global WT
     if !HasProp(WT, "restoreSelectedButton")
         return
-    WT.restoreSelectedButton.Enabled := WT.list.GetNext() != 0
-    WT.restoreAllButton.Enabled := WT.windows.Count > 0
+    row := WT.list.GetNext()
+    WT.restoreSelectedButton.Enabled := row && CanRestore(Integer(WT.list.GetText(row, 2)))
+    WT.restoreAllButton.Enabled := HasRestorableWindows()
 }
 
 RestoreSelected() {
     global WT
-    if row := WT.list.GetNext() {
+    if (row := WT.list.GetNext()) && CanRestore(Integer(WT.list.GetText(row, 2))) {
         if !RestoreWindow(Integer(WT.list.GetText(row, 2)))
             MsgBox("窗口暂时无法恢复，请确认目标程序与 WindowTool 的运行权限，并保留恢复记录。", "WindowTool")
     }
 }
 
+SettingsMouseMove(wp, lp, msg, hwnd) {
+    global WT
+    if WT.settings && !WT.hoverControl && !WT.hintRunning
+        && (hwnd = WT.settings.Hwnd || DllCall("IsChild", "Ptr", WT.settings.Hwnd, "Ptr", hwnd)) {
+        WT.hintRunning := true
+        SetTimer(SettingsHint, 60)
+    }
+}
+
 SettingsHint() {
     global WT
+    if !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd) {
+        SetTimer(SettingsHint, 0)
+        WT.hintRunning := false
+        return
+    }
     RevealSettingsFocus()
     MouseGetPos(, , &window, &control, 2)
     if window != WT.settings.Hwnd {
         UpdateSettingsHover(0)
+        if !HasProp(WT, "viewport") || !WT.viewport {
+            SetTimer(SettingsHint, 0)
+            WT.hintRunning := false
+            return
+        }
+        SetTimer(SettingsHint, 100)
         return
+    }
+    if !WT.hintRunning {
+        WT.hintRunning := true
+        SetTimer(SettingsHint, 60)
     }
     if control != WT.hoverControl {
         UpdateSettingsHover(control)
@@ -577,12 +689,16 @@ UpdateSummary() {
     status := ""
     if WT.recoveryBlocked
         status := "恢复记录异常，见诊断"
+    else if WT.pendingHide.Count && WT.pendingRestore.Count
+        status := "收起中 " WT.pendingHide.Count " · 恢复中 " WT.pendingRestore.Count
+    else if WT.pendingHide.Count
+        status := "正在确认收起 " WT.pendingHide.Count " 个"
+    else if WT.pendingRestore.Count
+        status := "正在恢复 " WT.pendingRestore.Count " 个"
     else if WT.activeIssues.Count || WT.warnings != ""
         status := "操作异常，见诊断"
     else if WT.keyErrors.Count
         status := WT.keyErrors.Count " 项键位不可用"
-    else if WT.pendingRestore.Count
-        status := "正在恢复 " WT.pendingRestore.Count " 个"
     else if WT.windows.Count
         status := "双击恢复"
     if status != ""
@@ -646,17 +762,22 @@ MaintainWindows() {
     previousCritical := A_IsCritical
     Critical("On")
     try {
-        stale := []
+        stale := [], changed := false
+        visible := WT.gui && WT.tabs.Value = 1 && DllCall("IsWindowVisible", "Ptr", WT.gui.Hwnd)
         for hwnd, record in WT.windows {
-            if WT.pendingRestore.Has(hwnd)
+            if WT.pendingRestore.Has(hwnd) || WT.pendingHide.Has(hwnd)
                 continue
             if !WindowMatches(hwnd, record)
                 stale.Push(hwnd)
             else if DllCall("IsWindowVisible", "Ptr", hwnd) {
                 DllCall("RemoveProp", "Ptr", hwnd, "Str", WT.prop, "Ptr")
                 stale.Push(hwnd)
-            } else {
-                try record.title := WinGetTitle("ahk_id " hwnd)
+            } else if visible {
+                try {
+                    title := WinGetTitle("ahk_id " hwnd)
+                    if !(record.title == title)
+                        record.title := title, changed := true
+                }
             }
         }
         for hwnd in stale
@@ -670,12 +791,9 @@ MaintainWindows() {
                 catch Error as e
                     WTLog("清理恢复记录失败: " e.Message)
             }
-            UpdateTrayTip()
         }
-        if WT.gui && DllCall("IsWindowVisible", "Ptr", WT.gui.Hwnd) && (WT.tabs.Value = 1 || stale.Length)
+        if changed || stale.Length
             RefreshManager()
-        else if stale.Length
-            UpdateTrayActions()
     } finally {
         Critical(previousCritical)
     }
@@ -690,7 +808,7 @@ ManagerExit(reason, code, decision := "") {
     RestoreAll()
     ; 退出仅作有界等待，绝不因目标无响应无限阻塞。
     deadline := UptimeMs() + 500
-    while WT.pendingRestore.Count && UptimeMs() < deadline {
+    while (WT.pendingRestore.Count || WT.pendingHide.Count) && UptimeMs() < deadline {
         Sleep(20)
         PollRestores()
     }
@@ -700,6 +818,7 @@ ManagerExit(reason, code, decision := "") {
         ShowManager()
         return 1
     }
+    SaveManagerWidths()
     UnregisterKeys()
     if WT.mutex {
         DllCall("CloseHandle", "Ptr", WT.mutex)
@@ -711,12 +830,61 @@ UpdateTrayActions() {
     global WT
     if !WT.trayReady
         return
+    ready := HasRestorableWindows()
+    latest := ready
+    if !latest {
+        for hwnd in WT.pendingHide {
+            if CanRequestLatest(hwnd) {
+                latest := true
+                break
+            }
+        }
+    }
     for label in ["恢复最近收起的窗口", "恢复全部窗口"] {
-        if WT.windows.Count
+        if A_Index = 1 ? latest : ready
             A_TrayMenu.Enable(label)
         else
             A_TrayMenu.Disable(label)
     }
+}
+
+; 仅持久化手调的三列。逻辑像素与列显隐一起校验，避免沿用不匹配的布局。
+ReadManagerWidths(value, showProcess, showTime) {
+    if !RegExMatch(value, "^(\d{1,4}),(\d{1,4}),(\d{1,4})$", &m)
+        return false
+    widths := [Integer(m[1]), Integer(m[2]), Integer(m[3])]
+    for i, shown in [true, showProcess, showTime]
+        if shown ? (widths[i] < 16 || widths[i] > 2048) : widths[i] != 0
+            return false
+    return widths
+}
+
+SaveManagerWidths() {
+    global WT
+    if !WT.list || !HasProp(WT, "autoWidths")
+        return
+    widths := [], hwnd := WT.list.Hwnd
+    for col in [0, 2, 3]
+        widths.Push(SendMessage(0x101D, col, 0, hwnd))
+    if WT.manualWidths = "" && WT.autoWidths = (widths[1] "|" widths[2] "|" widths[3])
+        return
+    value := Round(widths[1]*96/A_ScreenDPI) "," Round(widths[2]*96/A_ScreenDPI) "," Round(widths[3]*96/A_ScreenDPI)
+    if value = WT.manualWidths || !ReadManagerWidths(value, WT.showProcess, WT.showTime)
+        return
+    previous := A_IsCritical
+    Critical("On")
+    try {
+        temp := WT.ini ".width.tmp"
+        if FileExist(WT.ini)
+            FileCopy(WT.ini, temp, true)
+        else if FileExist(temp)
+            FileDelete(temp)
+        IniWrite(value, temp, "Interface", "ColumnWidths")
+        FileMove(temp, WT.ini, true)
+        WT.manualWidths := value
+    } catch Error as e
+        WTLog("保存列宽失败：" e.Message)
+    finally Critical(previous)
 }
 
 ApplyListPreferences() {
@@ -725,10 +893,22 @@ ApplyListPreferences() {
         layout := WT.showProcess ":" WT.showTime
         if WT.listLayout = layout
             return
+        initial := WT.listLayout = ""
         WT.listLayout := layout
         WT.list.ModifyCol(3, WT.showProcess ? 137 : 0)
         WT.list.ModifyCol(4, WT.showTime ? 76 : 0)
         FitManagerColumns(true)
+        WT.manualWidths := ""
+        if initial {
+            try {
+                value := IniRead(WT.ini, "Interface", "ColumnWidths", "")
+                if widths := ReadManagerWidths(value, WT.showProcess, WT.showTime) {
+                    for i, col in [0, 2, 3]
+                        SendMessage(0x101E, col, SettingsScale(widths[i]), WT.list.Hwnd)
+                    WT.manualWidths := value
+                }
+            }
+        }
     }
 }
 
@@ -740,7 +920,7 @@ FitManagerColumns(reset := false) {
     process := SendMessage(0x101D, 2, 0, hwnd)
     time := SendMessage(0x101D, 3, 0, hwnd)
     ; 任意一列被拖动后，后续刷新不再覆盖用户布局。
-    if !reset && WT.autoWidths != (title "|" process "|" time)
+    if !reset && (WT.manualWidths != "" || WT.autoWidths != (title "|" process "|" time))
         return
     rect := Buffer(16)
     DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rect)
