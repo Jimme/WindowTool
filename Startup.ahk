@@ -105,8 +105,7 @@ ConfigureStartup(enable, sid, testName := "") {
         folder.RegisterTaskDefinition(name, definition, 6, sid, , 3)
         taskWritten := true
         registered := folder.GetTask(name)
-        if !registered.Enabled || registered.Definition.Actions.Item(1).Path != A_ScriptFullPath
-            throw Error("任务注册后校验失败。")
+        VerifyStartupRegistration(registered, A_ScriptFullPath)
         for link in StartupLinks(A_ScriptFullPath) {
             backup := link ".WindowTool-disabled"
             if FileExist(backup)
@@ -153,6 +152,21 @@ StartupHelpText() {
         . "`n`n" WT.startupDetails
 }
 
+VerifyStartupRegistration(task, path) {
+    StartupOwned(task)
+    if !task.Enabled
+        throw Error("任务注册后仍未启用。")
+    issues := StartupIssues(task.Definition, path)
+    if issues != ""
+        throw Error("任务注册后校验失败：" RTrim(issues, "`r`n"))
+}
+
+StartupConfirmed(enable) {
+    global WT
+    return WT.startupChecked >= 0 && !WT.startupWarning
+        && (enable ? WT.startupPresent && WT.startupBaseline : !WT.startupPresent)
+}
+
 EnsureStartupStatus() {
     global WT
     if (WT.tabs.Value = 2 || WT.tabs.Value = 4)
@@ -178,6 +192,7 @@ RefreshStartup(resetChoice := false, folderProvider := StartupFolder) {
             note := "启用后在登录时延迟 10 秒启动。"
             WT.startupDetails := "未配置 WindowTool 管理员自启动任务。"
         }
+        WT.startupPresent := !!task
         SyncStartupChoice(!!task && task.Enabled, resetChoice)
         WT.startupEnable.Enabled := A_IsCompiled && !StartupIsPreview()
         WT.startupRepair.Enabled := WT.startupEnable.Enabled && !!task && issues != ""
@@ -195,7 +210,7 @@ RefreshStartup(resetChoice := false, folderProvider := StartupFolder) {
     } catch Error as e {
         WT.startupChecked := -1
         WT.startupStatus.Text := "无法读取登录启动状态"
-        WT.startupNote.Text := WT.startupEnable.Value != WT.startupBaseline
+        WT.startupNote.Text := StartupChoicePending()
             ? "自启修改尚未应用，请重新检测。" : "请到“状态与诊断”查看详细原因。"
         WT.startupDetails := "无法读取自启动状态：" e.Message
         WT.startupWarning := true
@@ -206,8 +221,18 @@ RefreshStartup(resetChoice := false, folderProvider := StartupFolder) {
     WT.startupStatus.Text := (WT.startupWarning ? "⚠  " : WT.startupBaseline ? "✓  " : "○  ") WT.startupStatus.Text
     UpdateStartupStatusColor()
     WT.startupRepair.Visible := WT.tabs.Value = 2 && WT.startupRepair.Enabled
+    if WT.startupRetry != -1 && StartupConfirmed(WT.startupRetry)
+        WT.startupRetry := -1
     WT.configButtons[4].Enabled := HasUnsavedSettings()
-    if WT.startupChecked >= 0 && InStr(WT.pageMessages.Get(2, ""), "自启未") = 1 {
+    ; 查询成功不一定表示之前失败的操作已经完成，须核对原目标。
+    if WT.startupGoal != -1 && StartupConfirmed(WT.startupGoal) {
+        WT.startupGoal := -1
+        if WT.activeIssues.Has("startup") {
+            WT.activeIssues.Delete("startup")
+            UpdateSummary()
+        }
+    }
+    if WT.startupChecked >= 0 && WT.startupGoal = -1 && InStr(WT.pageMessages.Get(2, ""), "自启未") = 1 {
         WT.pageMessages[2] := ""
         if WT.statusPage = 2
             WT.keyStatus.Text := HasUnsavedSettings() ? "有未应用的修改" : ""
@@ -216,11 +241,16 @@ RefreshStartup(resetChoice := false, folderProvider := StartupFolder) {
 
 SyncStartupChoice(enabled, resetChoice := false) {
     global WT
-    hasPendingChoice := WT.startupEnable.Value != WT.startupBaseline
+    hasPendingChoice := StartupChoicePending()
     WT.startupChecked := UptimeMs()
     WT.startupBaseline := enabled
     if resetChoice || !hasPendingChoice
         WT.startupEnable.Value := enabled
+}
+
+StartupChoicePending() {
+    global WT
+    return WT.startupEnable.Value != WT.startupBaseline || WT.startupRetry = WT.startupEnable.Value
 }
 
 ChangeStartup(enable) {
@@ -241,18 +271,22 @@ ChangeStartup(enable) {
                 throw Error("未能完成设置（退出码 " code "）。")
         }
         ok := true
-        if WT.activeIssues.Has("startup")
-            WT.activeIssues.Delete("startup")
     } catch Error as e {
         WT.lastError := StartupErrorText(e)
         WT.activeIssues["startup"] := WT.lastError
         MsgBox(WT.lastError, "WindowTool", "Icon!")
     }
     ; 写入后必须再读确认。检测失败或实际值不符时保留用户选择。
+    WT.startupGoal := enable
     RefreshStartup()
-    verified := ok && WT.startupChecked >= 0 && WT.startupBaseline = enable
+    verified := ok && StartupConfirmed(enable)
+    if ok && !verified {
+        WT.lastError := "登录启动状态未确认，请重新检测并核对任务配置。"
+        WT.activeIssues["startup"] := WT.lastError
+    }
     if verified {
         ; “立即修复”成功后也要同步选择，避免下次应用撤销修复。
+        WT.startupRetry := -1
         WT.startupEnable.Value := enable
         WT.configButtons[4].Enabled := HasUnsavedSettings()
     }
@@ -297,6 +331,8 @@ StartupIssues(definition, currentPath) {
         issues .= "电池供电时无法启动。`r`n"
     if definition.Settings.StopIfGoingOnBatteries
         issues .= "切换到电池供电时会停止。`r`n"
+    if definition.Settings.MultipleInstances != 2
+        issues .= "任务重复启动策略应为忽略新实例。`r`n"
     validLogon := false
     expectedSid := StartupSID()
     if AccountSID(definition.Principal.UserId) != expectedSid
@@ -308,6 +344,8 @@ StartupIssues(definition, currentPath) {
                 issues .= "登录延迟应为 10 秒。`r`n"
         }
     }
+    if definition.Triggers.Count != 1
+        issues .= "应仅有一个登录触发器。`r`n"
     if !validLogon
         issues .= "缺少有效的用户登录触发器。`r`n"
     return issues

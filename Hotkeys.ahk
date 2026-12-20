@@ -368,6 +368,7 @@ ConfirmLeaveSettings(decision := "", action := "退出") {
             FillSettings(WT.configuredKeys.Length ? WT.configuredKeys : WT.keys)
             WT.processOption.Value := WT.showProcess
             WT.timeOption.Value := WT.showTime
+            WT.startupRetry := -1
             WT.startupEnable.Value := WT.startupBaseline
             WT.resetWidths := false
             WT.winF11Option.Value := WT.winF11Hook

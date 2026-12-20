@@ -940,6 +940,7 @@ RunBackgroundTests() {
         Assert(stamp >= 0 && stamp = WT.startupChecked && !WT.startupEnable.Enabled, "只读状态复用缓存", results)
         RefreshStartup()
         Assert(WT.startupChecked > stamp, "主动检测绕过缓存", results)
+        TestStartupConfirmation(results)
         ; 模拟可编辑时用户更改了自启，随后任务服务不可用。不调用真实任务写入。
         for baseline in [false, true] {
             SyncStartupChoice(baseline, true)
@@ -1063,6 +1064,7 @@ RunBackgroundTests() {
             && InStr(FileRead(WT.journal), pending "|"), "确认隐藏后转入带激活意图的恢复队列", results)
         parent.Destroy()
         PollRestores()
+        TestHideProbeQueue(results)
         SettingsHint()
         Assert(!WT.hintRunning && !DllCall("IsWindowVisible", "Ptr", WT.settings.Hwnd),
             "隐藏设置窗口不持续轮询悬停状态", results)
@@ -1075,6 +1077,96 @@ RunBackgroundTests() {
         if FileExist(file)
             FileDelete(file)
     ExitApp(success ? 0 : 1)
+}
+
+TestStartupConfirmation(results) {
+    global WT
+    ; 使用内存中的任务定义，不注册、删除或运行系统任务。
+    service := ComObject("Schedule.Service")
+    service.Connect()
+    sid := StartupSID()
+    def := StartupDefinition(service, sid, A_ScriptFullPath)
+    task := {Name:StartupName(sid), Enabled:true, Definition:def, LastTaskResult:0}
+    folder := {GetTasks:(self, flags) => [task]}
+    readTask := () => folder
+    VerifyStartupRegistration(task, A_ScriptFullPath)
+    WT.activeIssues["startup"] := "模拟失败", WT.startupGoal := true
+    WT.activeIssues["other"] := "其他问题", WT.lastError := "历史错误"
+    def.Principal.RunLevel := 0
+    rejected := false
+    try VerifyStartupRegistration(task, A_ScriptFullPath)
+    catch Error as e
+        rejected := InStr(e.Message, "最高权限")
+    RefreshStartup(true, readTask)
+    Assert(rejected && WT.startupBaseline && !StartupConfirmed(true)
+        && WT.activeIssues.Has("startup"), "已启用但权限异常不算成功", results)
+    WT.startupRetry := true
+    RefreshStartup(false, readTask)
+    Assert(HasUnsavedSettings() && WT.configButtons[4].Enabled, "开关相同但配置异常仍可重试", results)
+    Assert(ConfirmLeaveSettings("Discard") && !HasUnsavedSettings() && WT.startupRetry = -1,
+        "放弃未确认的自启修改后不再重试", results)
+    WT.startupRetry := true
+    def.Principal.RunLevel := 1
+    def.Settings.MultipleInstances := 0
+    Assert(InStr(StartupIssues(def, A_ScriptFullPath), "重复启动"), "识别多实例策略异常", results)
+    def.Settings.MultipleInstances := 2
+    def.Triggers.Create(9)
+    Assert(InStr(StartupIssues(def, A_ScriptFullPath), "仅有一个"), "识别多余的触发器", results)
+    def.Triggers.Remove(2)
+    RefreshStartup(false, UnavailableTaskFolder)
+    Assert(!StartupConfirmed(true) && WT.activeIssues.Has("startup"), "读取失败保留自启告警", results)
+    task.Enabled := false
+    RefreshStartup(false, readTask)
+    Assert(!StartupConfirmed(false) && WT.activeIssues.Has("startup") && WT.startupEnable.Value,
+        "仅停用不算删除或启用，保留待重试的选择", results)
+    task.Enabled := true
+    RefreshStartup(true, readTask)
+    Assert(StartupConfirmed(true) && !HasUnsavedSettings() && WT.startupRetry = -1
+        && !WT.activeIssues.Has("startup") && WT.activeIssues.Has("other")
+        && WT.lastError = "历史错误", "外部修复只清除已解决的自启告警", results)
+    WT.activeIssues.Delete("other")
+    WT.activeIssues["startup"] := "删除失败", WT.startupGoal := false
+    RefreshStartup(true, readTask)
+    Assert(WT.activeIssues.Has("startup"), "健康任务仍存在时保留删除失败告警", results)
+    RefreshStartup(true, () => {GetTasks:(self, flags) => []})
+    Assert(StartupConfirmed(false) && !WT.activeIssues.Has("startup")
+        && !InStr(WT.summary.Text, "操作异常") && !InStr(BuildTrayTip(), "运行异常"),
+        "确认删除后同步窗口及托盘状态", results)
+    WT.lastError := ""
+}
+
+TestHideProbeQueue(results) {
+    global WT
+    parent := Gui(), probes := [], ids := [], now := UptimeMs()
+    visible := (hwnd) => true
+    blocked := (hwnd, ms) => (probes.Push({id:hwnd, ms:ms}), false)
+    Loop 20 {
+        hwnd := parent.AddText("Hidden", "模拟超时").Hwnd
+        ids.Push(hwnd)
+        DllCall("SetProp", "Ptr", hwnd, "Str", WT.prop, "Ptr", A_Index)
+        WT.windows[hwnd] := {title:"模拟超时", token:A_Index, order:A_Index}
+        WT.pendingHide[hwnd] := {started:now-3100-A_Index, cancel:false, activate:false}
+    }
+    SaveJournal()
+    WT.pendingRestore[42] := {started:now, activate:false}
+    fair := true
+    Loop ids.Length {
+        CollectRestores(visible, blocked)
+        fair := fair && probes.Length = A_Index && probes[-1].ms = 5
+            && probes[-1].id = ids[ids.Length+1-A_Index]
+    }
+    Assert(fair, "20 项超时按到期顺序每轮只探测一次", results)
+    Assert(!WT.pendingRestore.Has(42) && WT.pendingHide.Count = 20
+        && InStr(FileRead(WT.journal), ids[1] "|"), "批量超时仍清理失效项并保留等待记录", results)
+    for id in ids {
+        fair := fair && WT.pendingHide[id].nextProbe >= now + 500
+        WT.pendingHide[id].nextProbe := UptimeMs() + 5000
+    }
+    CollectRestores(visible, blocked)
+    Assert(fair && probes.Length = 20, "未到重试时间不重复探测", results)
+    parent.Destroy()
+    PollRestores()
+    Assert(!WT.pendingHide.Count && !WT.windows.Count, "超时目标关闭后清理队列", results)
 }
 
 UnavailableTaskFolder() {

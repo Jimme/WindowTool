@@ -232,8 +232,10 @@ ClearConfigMessages() {
         WT.keyStatus.Text := ""
 }
 
-SettingsOptionChanged(*) {
+SettingsOptionChanged(control := 0, *) {
     global WT
+    if control = WT.startupEnable
+        WT.startupRetry := -1
     ClearConfigMessages()
     WT.keyStatus.Text := HasUnsavedSettings() ? "有未应用的修改" : ""
     RefreshKeyStates()
@@ -419,11 +421,13 @@ ApplySettings(closeAfter := false) {
         !!WT.winF11Option.Value) {
         return ShowSaveFailure(WT.failedKey ? 2 : WT.tabs.Value - 1, WT.keyStatus.Text, WT.failedKey)
     }
-    if wantedStartup != WT.startupBaseline {
+    if StartupChoicePending() {
         if !WT.startupEnable.Enabled || WT.startupChecked < 0
             return ShowSaveFailure(1, "自启未应用，请重新检测。快捷键与列表已保存。")
-        if !ChangeStartup(wantedStartup)
+        if !ChangeStartup(wantedStartup) {
+            WT.startupRetry := StartupConfirmed(wantedStartup) ? -1 : wantedStartup
             return ShowSaveFailure(1, "自启未确认，请重新检测。快捷键与列表已保存。")
+        }
     }
     RefreshKeyStates()
     RefreshDiagnostics()
@@ -460,7 +464,7 @@ HasUnsavedSettings() {
     }
     return WT.resetWidths || WT.processOption.Value != WT.showProcess || WT.timeOption.Value != WT.showTime
         || !!WT.winF11Option.Value != WT.winF11Hook
-        || WT.startupEnable.Value != WT.startupBaseline
+        || StartupChoicePending()
 }
 
 ShowLicense(*) {
@@ -503,8 +507,10 @@ ResetSettingsPage(*) {
         WT.winF11Option.Value := false
     } else if WT.tabs.Value = 2 {
         WT.resetWidths := WT.manualWidths != ""
-        if WT.startupEnable.Enabled
+        if WT.startupEnable.Enabled {
+            WT.startupRetry := -1
             WT.startupEnable.Value := false
+        }
         WT.processOption.Value := true, WT.timeOption.Value := true
     } else
         return

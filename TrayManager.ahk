@@ -1,8 +1,9 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
 ; Copyright (C) 2026 JimmeYoumu
 ; 托盘与窗口管理。保留原有窗口定位逻辑。
-global WT := {version: "0.3.1", windows: Map(), keys: [], configuredKeys: [], keyErrors: Map(), bindings: Map(), nextKeyId: 8192,
+global WT := {version: "0.3.2", windows: Map(), keys: [], configuredKeys: [], keyErrors: Map(), bindings: Map(), nextKeyId: 8192,
     winF11Hook: false, pendingHide: Map(), startupChecked: -1, startupBaseline: false,
+    startupPresent: false, startupGoal: -1, startupRetry: -1,
     startupWarning: true, startupLabel: "未检测", startupDetails: "尚未检测登录启动。",
     resetWidths: false, manualWidths: "", failedKey: 0, hintRunning: false,
     gui: 0, list: 0, settings: 0, recorder: 0, warnings: "", summary: 0, snapshot: "",
@@ -210,6 +211,8 @@ RecoverWindows() {
         throw Error("恢复记录部分损坏，已尝试恢复有效窗口。请保留原文件并检查。")
 }
 
+IsWindowShown(hwnd) => DllCall("IsWindowVisible", "Ptr", hwnd)
+
 WindowResponsive(hwnd, timeout := 50) {
     return DllCall("SendMessageTimeoutW", "Ptr", hwnd, "UInt", 0, "Ptr", 0, "Ptr", 0,
         "UInt", 0x23, "UInt", timeout, "Ptr", 0)
@@ -361,38 +364,45 @@ PollRestores() {
     finally Critical(previous)
 }
 
-CollectRestores() {
+CollectRestores(isVisible := IsWindowShown, probe := WindowResponsive) {
     global WT
     done := [], timeout := []
-    changed := false
+    changed := false, due := 0, now := UptimeMs(), firstTimeout := false
     for hwnd, request in WT.pendingHide.Clone() {
         if !WT.windows.Has(hwnd) || !WindowMatches(hwnd, WT.windows[hwnd]) {
             done.Push(hwnd)
             continue
         }
-        if !DllCall("IsWindowVisible", "Ptr", hwnd) {
+        if !isVisible.Call(hwnd) {
             WT.pendingHide.Delete(hwnd)
             changed := true
-            if request.cancel || UptimeMs() - request.started >= 3000
+            if request.cancel || now - request.started >= 3000
                 RestoreWindow(hwnd, request.activate, true)
-        } else if UptimeMs() - request.started >= 3000 {
+        } else if now - request.started >= 3000 {
             ; 隐藏请求无法撤销。只在目标重新响应后补发显示请求，先保留令牌与磁盘记录。
             if !HasProp(request, "nextProbe") {
                 request.cancel := true
-                request.nextProbe := 0
-                WT.lastError := "收起超时，正在确认窗口状态。"
-                WTLog(WT.lastError)
+                request.nextProbe := request.started + 3000
+                firstTimeout := true
                 changed := true
             }
-            if UptimeMs() >= request.nextProbe {
-                request.nextProbe := UptimeMs() + 500
-                if WindowResponsive(hwnd, 5) && WindowMatches(hwnd, WT.windows[hwnd])
-                    && DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", 8) {
-                    WT.pendingHide.Delete(hwnd)
-                    WT.pendingRestore[hwnd] := {started: UptimeMs(), activate: request.activate, checkAgain: true}
-                    changed := true
-                }
-            }
+            ; 每轮只等一个窗口，按到期时间选取，避免队尾长期得不到检查。
+            if now >= request.nextProbe && (!due || request.nextProbe < WT.pendingHide[due].nextProbe)
+                due := hwnd
+        }
+    }
+    if firstTimeout {
+        WT.lastError := "收起超时，正在确认窗口状态。"
+        WTLog(WT.lastError)
+    }
+    if due {
+        request := WT.pendingHide[due]
+        request.nextProbe := UptimeMs() + 500
+        if probe.Call(due, 5) && WindowMatches(due, WT.windows[due])
+            && DllCall("ShowWindowAsync", "Ptr", due, "Int", 8) {
+            WT.pendingHide.Delete(due)
+            WT.pendingRestore[due] := {started: UptimeMs(), activate: request.activate, checkAgain: true}
+            changed := true
         }
     }
     for hwnd, request in WT.pendingRestore {
